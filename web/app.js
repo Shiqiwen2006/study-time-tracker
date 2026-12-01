@@ -309,12 +309,12 @@ function pickerCandidates(){
 function pickerRow(app){
   const existing=(appState.data?.config?.apps||[]).find(item=>isSameApp(item,app));
   const blocked=appBlockedReason(app),saving=appPicker.savingIds.has(String(app.id));
-  const resolve=!!blocked&&canResolveApp(app),browser=isBrowserApp(app);
+  const resolve=!existing&&!!blocked&&canResolveApp(app),browser=isBrowserApp(app);
   const detail=existing?(existing.enabled===false?'已添加 · 已停用，可在软件列表中启用':'已添加到学习统计'):blocked||categoryName(app.category);
   const metadata=[app.publisher,app.version].filter(Boolean).join(' · ');
   const disabled=!!existing||(!!blocked&&!resolve)||saving;
   const state=saving?'<span class="picker-mini-loader"></span><span>添加中</span>':existing?`${icon('check',16)}<span>已添加</span>`:resolve?`${icon('folder',16)}<span>选择程序</span>`:blocked?`${icon(browser?'websites':'info',16)}<span>${browser?(supportsBrowserExtension(app)?'使用扩展':'未支持'):'不可计时'}</span>`:`${icon('plus',16)}<span>添加</span>`;
-  return `<button type="button" class="app-picker-row${existing?' is-added':''}${blocked?' is-blocked':''}${resolve?' is-resolvable':''}" data-action="${resolve?'resolve-installed-app':'add-installed-app'}" data-id="${e(app.id)}" ${disabled?'disabled':''} aria-label="${e(`${app.name}，${detail}${resolve?'，选择主程序后添加':''}`)}" title="${e([app.name,metadata,app.path||app.exe,detail].filter(Boolean).join('\n'))}">${appIcon(app)}<span class="picker-app-copy"><strong>${e(app.name||app.exe||'未命名应用')}</strong>${metadata?`<span class="picker-app-meta">${e(metadata)}</span>`:''}<span class="picker-app-detail">${e(detail)}</span></span><span class="picker-row-state">${state}</span></button>`;
+  return `<button type="button" class="app-picker-row${existing?' is-added':''}${blocked&&!existing?' is-blocked':''}${resolve?' is-resolvable':''}" data-action="${resolve?'resolve-installed-app':'add-installed-app'}" data-id="${e(app.id)}" ${disabled?'disabled':''} aria-label="${e(`${app.name}，${detail}${resolve?'，选择主程序后添加':''}`)}" title="${e([app.name,metadata,app.path||app.exe,detail].filter(Boolean).join('\n'))}">${appIcon(app)}<span class="picker-app-copy"><strong>${e(app.name||app.exe||'未命名应用')}</strong>${metadata?`<span class="picker-app-meta">${e(metadata)}</span>`:''}<span class="picker-app-detail">${e(detail)}</span></span><span class="picker-row-state">${state}</span></button>`;
 }
 function updatePickerResults(){
   if(!appPicker.open)return;

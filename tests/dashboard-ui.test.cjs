@@ -259,6 +259,7 @@ test('unresolved application selection opens the manual route and uses only the 
   await ui.action('open-app-picker');
   assert.match(ui.node('app-picker-results').innerHTML,/is-added/);assert.match(ui.node('app-picker-results').innerHTML,/已添加到学习统计/);
   assert.doesNotMatch(ui.node('app-picker-results').innerHTML,/<span>选择程序<\/span>/,'the product retains its resolved link after reopening');
+  assert.doesNotMatch(ui.node('app-picker-results').innerHTML,/选择主程序后添加|is-blocked|is-resolvable/,'linked products expose only their added state');
 });
 
 test('binding an unresolved product to an existing disabled executable preserves the rule and its state',async()=>{
