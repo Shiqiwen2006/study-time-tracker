@@ -1,15 +1,23 @@
 const elements = Object.fromEntries([
   "status-dot", "status-label", "status-detail", "browser", "current-domain", "last-success",
   "pair-form", "pair-token", "connect", "disconnect", "feedback",
+  "file-permission", "file-help", "file-settings",
 ].map(id => [id, document.getElementById(id)]));
 let busy = false;
+let browser = "chrome";
+const localLabels = { pdf: "本地 PDF", ebook: "本地电子书", text: "本地文本", web: "本地网页", table: "本地表格", image: "本地图片" };
 
 function showStatus(status = {}) {
+  browser = status.browser === "edge" ? "edge" : "chrome";
   elements.browser.textContent = status.browser === "edge" ? "Edge" : "Chrome";
   elements["status-dot"].className = `dot${status.connected ? " connected" : status.configured ? " warning" : ""}`;
   elements["status-label"].textContent = status.connected ? "已连接本机" : status.configured ? "等待桌面程序" : "尚未配对";
   elements["status-detail"].textContent = status.error || (status.connected ? "连接正常，具体计时状态请查看桌面程序。" : "在下方粘贴桌面程序提供的配对码。");
-  elements["current-domain"].textContent = status.domain || "当前无可报告网页";
+  elements["current-domain"].textContent = status.domain || localLabels[status.local_document] || "当前无可报告来源";
+  elements["file-permission"].textContent = status.file_access_allowed === true ? "已允许" : "未允许";
+  elements["file-help"].textContent = status.file_access_allowed === true
+    ? "本地阅读权限已开启，仅报告文件类别，不报告文件名或路径。"
+    : "要统计本地 PDF 等阅读文件，请在扩展详情中开启“允许访问文件网址”。未开启不影响学习网站统计。";
   elements["last-success"].textContent = status.last_success
     ? new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }).format(new Date(status.last_success))
     : "—";
@@ -72,6 +80,14 @@ elements.disconnect.addEventListener("click", async () => {
     feedback("断开失败，请重试。", true);
   } finally {
     setBusy(false);
+  }
+});
+
+elements["file-settings"].addEventListener("click", async () => {
+  try {
+    await chrome.tabs.create({ url: `${browser}://extensions/?id=${chrome.runtime.id}` });
+  } catch {
+    feedback("请手动打开浏览器扩展管理页，进入本扩展的详情并开启文件访问权限。", true);
   }
 });
 

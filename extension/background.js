@@ -34,18 +34,34 @@ async function saveStatus(status) {
   await chrome.storage.session.set({ [STATUS_KEY]: status });
 }
 
-async function readSnapshot() {
+function fileSchemeAccessAllowed() {
+  return new Promise(resolve => {
+    try {
+      if (typeof chrome.extension?.isAllowedFileSchemeAccess !== "function") {
+        resolve(false);
+        return;
+      }
+      chrome.extension.isAllowedFileSchemeAccess(allowed => {
+        resolve(!chrome.runtime.lastError && allowed === true);
+      });
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function readSnapshot(fileAccessAllowed) {
   try {
     const window = await chrome.windows.getLastFocused({ windowTypes: ["normal"] });
     if (!window.focused || window.state === "minimized") return activitySnapshot(BROWSER, window);
     const tabs = await chrome.tabs.query({ active: true, windowId: window.id });
-    return activitySnapshot(BROWSER, window, tabs[0]);
+    return activitySnapshot(BROWSER, window, tabs[0], fileAccessAllowed);
   } catch {
     return activitySnapshot(BROWSER);
   }
 }
 
-async function postSnapshot(token, snapshot) {
+async function postSnapshot(token, snapshot, fileAccessAllowed = false) {
   const previous = (await chrome.storage.session.get(STATUS_KEY))[STATUS_KEY] || {};
   const status = {
     configured: true,
@@ -53,6 +69,8 @@ async function postSnapshot(token, snapshot) {
     last_attempt: Date.now(),
     last_success: previous.last_success || null,
     domain: snapshot.domain,
+    local_document: snapshot.local_document,
+    file_access_allowed: fileAccessAllowed,
     focused: snapshot.focused,
     error: null,
     browser: BROWSER,
@@ -88,16 +106,20 @@ async function postSnapshot(token, snapshot) {
 }
 
 async function refresh() {
+  const fileAccessAllowed = await fileSchemeAccessAllowed();
   const token = normalizeToken((await chrome.storage.local.get(TOKEN_KEY))[TOKEN_KEY]);
   if (!token) {
     updatePolling(false);
-    const status = { configured: false, connected: false, browser: BROWSER, domain: null, error: null };
+    const status = {
+      configured: false, connected: false, browser: BROWSER, domain: null,
+      local_document: null, file_access_allowed: fileAccessAllowed, error: null,
+    };
     await saveStatus(status);
     return status;
   }
-  const snapshot = await readSnapshot();
-  updatePolling(Boolean(snapshot.focused && snapshot.domain && !snapshot.incognito));
-  return postSnapshot(token, snapshot);
+  const snapshot = await readSnapshot(fileAccessAllowed);
+  updatePolling(Boolean(snapshot.focused && (snapshot.domain || snapshot.local_document) && !snapshot.incognito));
+  return postSnapshot(token, snapshot, fileAccessAllowed);
 }
 
 function requestRefresh() {

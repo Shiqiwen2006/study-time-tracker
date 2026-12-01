@@ -15,8 +15,25 @@ SITES = {
     'AI 助手': ['chatgpt.com', 'claude.ai', 'gemini.google.com', 'chat.deepseek.com'],
 }
 VIDEO_DOMAINS = ('bilibili.com', 'b23.tv', 'youtube.com', 'youtu.be', 'douyin.com', 'ixigua.com', 'youku.com', 'v.qq.com', 'twitch.tv', 'douyu.com', 'huya.com')
-BROWSERS = {'chrome.exe': 'chrome', 'msedge.exe': 'edge', 'firefox.exe': 'unsupported', 'brave.exe': 'unsupported', 'slbrowser.exe': 'unsupported', 'quark.exe': 'unsupported'}
+# One shared boundary for source resolution, manual additions, and both pickers.
+# Only Chrome and Edge have a paired tab bridge. Recognizing another browser
+# here excludes whole-application time; it does not enable website tracking.
+BROWSERS = dict.fromkeys((
+    'firefox.exe', 'brave.exe', 'slbrowser.exe', 'quark.exe', 'chromium.exe',
+    'chrome_proxy.exe', 'msedge_proxy.exe', 'vivaldi.exe', 'opera.exe',
+    'opera_gx.exe', 'browser.exe', '360chrome.exe', '360se.exe',
+    'sogouexplorer.exe', 'qqbrowser.exe', 'liebao.exe', 'maxthon.exe',
+    'centbrowser.exe', 'thorium.exe', 'waterfox.exe', 'librewolf.exe',
+    'floorp.exe', 'arc.exe', 'zen.exe', 'whale.exe', 'avastbrowser.exe',
+    'avgbrowser.exe', 'msedgewebview2.exe', 'webviewhost.exe',
+), 'unsupported')
+BROWSERS.update({'chrome.exe': 'chrome', 'msedge.exe': 'edge'})
+BROWSER_EXECUTABLES = frozenset(BROWSERS)
 WPS_EXECUTABLES = ('wpspdf.exe', 'wps.exe', 'et.exe', 'wpp.exe')
+
+
+def is_browser_executable(path):
+    return Path(path).name.lower() in BROWSER_EXECUTABLES
 
 
 def wps_identity(path):
@@ -73,6 +90,11 @@ class Config:
             # Never silently overwrite a broken configuration.
             saved = json.loads(self.path.read_text(encoding='utf-8'))
             self.data.update(saved)
+        # Preserve old rows and all historical records, but never resume broad
+        # browser timing when a newer release recognizes an old selected exe.
+        for app in self.data['apps']:
+            if is_browser_executable(str(app.get('path', ''))):
+                app['enabled'] = False
         token_path = self.directory / 'browser-token.txt'
         if not token_path.exists():
             token_path.write_text(secrets.token_hex(32), encoding='ascii')
@@ -92,20 +114,27 @@ class Config:
     def update_apps(self, apps):
         if not isinstance(apps, list) or len(apps) > 1000:
             raise ValueError('软件列表无效')
+        with self.lock:
+            legacy_browsers = {
+                os.path.normcase(os.path.abspath(str(item.get('path', ''))))
+                for item in self.data['apps'] if is_browser_executable(str(item.get('path', '')))
+            }
         clean = {}
         for item in apps:
             path = str(item.get('path', '')).strip()
             if not path.lower().endswith('.exe') or not os.path.isabs(path):
                 raise ValueError('请选择软件的完整 .exe 路径')
             exe = Path(path).name.lower()
-            if exe in BROWSERS:
+            browser = is_browser_executable(path)
+            if browser and os.path.normcase(os.path.abspath(path)) not in legacy_browsers:
                 raise ValueError('浏览器应通过网站白名单统计，不能作为整个应用纳入')
             name = clean_text(item.get('name', Path(path).stem), '软件名称', 100)
             category = clean_text(item.get('category', '自定义软件'), '分类', 40, '自定义软件')
-            record = {'id': app_id(path), 'name': name, 'path': path, 'exe': exe, 'category': category, 'enabled': bool(item.get('enabled', True))}
             # MSIX paths change on app upgrades; preserve the verified package family.
             family = package_family_from_path(path) or item.get('package_family')
-            if isinstance(family, str) and re.fullmatch(r'[A-Za-z0-9._-]+', family):
+            family = family if isinstance(family, str) and re.fullmatch(r'[A-Za-z0-9._-]+', family) else None
+            record = {'id': app_id(path, family), 'name': name, 'path': path, 'exe': exe, 'category': category, 'enabled': False if browser else bool(item.get('enabled', True))}
+            if family:
                 record['package_family'] = family
             clean[record['id']] = record
         with self.lock:

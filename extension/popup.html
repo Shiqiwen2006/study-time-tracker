@@ -12,7 +12,11 @@
     <section class="connection" aria-live="polite">
       <div class="status-line"><span class="dot" id="status-dot"></span><strong id="status-label">正在读取连接状态…</strong><span class="tag" id="browser">浏览器</span></div>
       <p class="status-detail" id="status-detail">仅连接本机桌面程序。</p>
-      <dl><dt>当前域名</dt><dd id="current-domain">—</dd><dt>最近连接</dt><dd id="last-success">—</dd></dl>
+      <dl><dt>当前来源</dt><dd id="current-domain">—</dd><dt>最近连接</dt><dd id="last-success">—</dd><dt>本地文件</dt><dd id="file-permission">正在检查…</dd></dl>
+    </section>
+    <section class="file-permission" aria-label="本地文件权限">
+      <p id="file-help">本地阅读需要你在扩展详情中开启“允许访问文件网址”。</p>
+      <button class="secondary" id="file-settings" type="button">打开扩展权限设置</button>
     </section>
     <form id="pair-form">
       <label for="pair-token">桌面程序配对码</label>
@@ -22,7 +26,7 @@
       <button class="secondary" id="disconnect" type="button">断开并清除配对码</button>
       <p class="feedback" id="feedback" role="status"></p>
     </form>
-    <aside><strong>只报告当前域名</strong><p>不发送完整网址、网页标题、正文或输入内容。是否计时由桌面程序的白名单、前台窗口和空闲规则决定。</p><p>不向网页注入脚本。支持浏览器中打开的在线 PDF；无痕窗口不统计。</p></aside>
+    <aside><strong>只报告域名或文件类别</strong><p>不发送完整网址、文件路径、文件名、网页标题、正文或输入内容。是否计时由桌面程序的规则决定。</p><p>不向网页注入脚本。允许文件权限后支持 PDF、电子书、文本、网页、CSV 和图片；本地音视频、目录与无痕窗口不统计。</p></aside>
   </main>
   <footer>本机连接 · 127.0.0.1:47831</footer>
   <script type="module" src="popup.js"></script>

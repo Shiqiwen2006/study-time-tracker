@@ -30,6 +30,8 @@ function icon(name, size = 17, cls = '') {
 }
 const pageNames = {overview:'概览', apps:'学习软件', websites:'学习网站', records:'时间记录', settings:'设置'};
 const appState = {page:'overview', range:'today', start:'', end:'', data:null, busy:false, connected:false, scanResults:[], browserSetup:null, appSearch:'', siteSearch:'', siteDraft:{domain:'',category:'research'}, renderedConfig:'', chartGroup:'source', chartHover:false};
+const appPicker={open:false,request:0,apps:[],filter:'all',search:'',loading:false,error:'',savingIds:new Set(),writeQueue:Promise.resolve(),lastAdded:''};
+const appIconCache=new Map(),validatedIconCache=new Map();
 const DEMO = new URLSearchParams(location.search).get('demo') === '1';
 const TZ = 'Asia/Shanghai';
 function dateKey(date = new Date()) { const parts=new Intl.DateTimeFormat('en-CA', {timeZone:TZ,year:'numeric',month:'2-digit',day:'2-digit'}).formatToParts(date); const get=type=>parts.find(part=>part.type===type).value;return `${get('year')}-${get('month')}-${get('day')}`; }
@@ -66,12 +68,50 @@ async function api(method, ...args) {
 }
 function params() { return {range:appState.range, ...(appState.range === 'custom' ? {start:appState.start,end:appState.end} : {})}; }
 function categoryName(value) {
-  const map = {ai:'AI 助手', agent:'AI 助手', coding:'编程开发', development:'编程开发', research:'论文研究', notes:'笔记整理', reading:'文献阅读', docs:'技术文档', academic:'学术检索', website:'学习网站', other:'其他学习', manual:'手动修正'};
+  const map = {ai:'AI 助手', agent:'AI 助手', coding:'编程开发', development:'编程开发', research:'论文研究', notes:'笔记整理', reading:'文献阅读', docs:'技术文档', academic:'学术检索', website:'学习网站', document:'本地文件阅读', other:'其他学习', manual:'手动修正'};
   return map[value] || value || '学习工具';
 }
 function avatar(name, kind = '', index = 0) {
   const colors = ['','purple','green','gray'];
   return `<span class="source-avatar ${colors[index % colors.length]}">${kind === 'website' ? icon('websites',16) : e(String(name || '?').slice(0,1).toUpperCase())}</span>`;
+}
+function appPathKey(app){return String(app?.path||'').replaceAll('/','\\').toLowerCase();}
+function isSameApp(left,right){return !!left&&!!right&&((left.id&&right.id&&String(left.id)===String(right.id))||(appPathKey(left)&&appPathKey(left)===appPathKey(right)));}
+function serializableApp(app){
+  const result={id:app.id,name:app.name,path:app.path,exe:app.exe,category:app.category||'自定义软件',enabled:app.enabled!==false};
+  if(typeof app.package_family==='string')result.package_family=app.package_family;
+  return result;
+}
+function safePngIcon(value){
+  if(typeof value!=='string'||value.length>180000||!/^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value))return '';
+  if(validatedIconCache.has(value))return validatedIconCache.get(value);
+  let safe='';
+  try{
+    const encoded=value.slice('data:image/png;base64,'.length);
+    if(encoded.length%4!==0)throw new Error('invalid base64');
+    const bytes=atob(encoded);
+    const signature=[137,80,78,71,13,10,26,10];
+    if(bytes.length<33||signature.some((byte,index)=>bytes.charCodeAt(index)!==byte)||bytes.slice(12,16)!=='IHDR')throw new Error('invalid PNG');
+    const read32=offset=>((bytes.charCodeAt(offset)*0x1000000)+(bytes.charCodeAt(offset+1)<<16)+(bytes.charCodeAt(offset+2)<<8)+bytes.charCodeAt(offset+3));
+    const width=read32(16),height=read32(20);
+    if(read32(8)!==13||width<1||height<1||width>256||height>256)throw new Error('oversized icon');
+    safe=value;
+  }catch(_error){}
+  if(validatedIconCache.size<1500)validatedIconCache.set(value,safe);
+  return safe;
+}
+function appIcon(app){
+  const candidate=app.icon||appIconCache.get(String(app.id))||appIconCache.get(appPathKey(app));
+  const source=safePngIcon(candidate);
+  return `<span class="native-app-icon" aria-hidden="true"><span class="native-app-fallback">${icon('apps',22)}</span>${source?`<img data-app-icon src="${source}" alt="" loading="lazy" decoding="async">`:''}</span>`;
+}
+function appBlockedReason(app){
+  const exe=String(app.exe||app.path||'').replaceAll('\\','/').split('/').at(-1).toLowerCase();
+  const browsers=['chrome.exe','msedge.exe','firefox.exe','brave.exe','slbrowser.exe','quark.exe','iexplore.exe','opera.exe','vivaldi.exe','360chrome.exe','360se.exe','sogouexplorer.exe'];
+  if(app.is_browser||browsers.includes(exe))return '浏览器不能整应用添加；Chrome/Edge 可统计白名单网站和已授权本地文件';
+  if(app.blocked_reason)return String(app.blocked_reason);
+  if(!app.path||!String(app.path).toLowerCase().endsWith('.exe'))return '暂未找到应用程序，请手动选择 .exe';
+  return '';
 }
 function statusInfo() {
   const status = appState.data?.status || {};
@@ -89,7 +129,7 @@ function updateChrome() {
   $('#sidebar-status').innerHTML = `<span class="status-dot ${status.dot}"></span><span>${e(status.short)}</span>`;
   $('#pause-button').disabled = !appState.connected;
   $('#pause-button').innerHTML = `${icon(paused ? 'play' : 'pause',12)}${paused ? '恢复统计' : '暂停统计'}`;
-  $('#version').textContent = `学习时长统计系统 · ${appState.data?.version || '1.0.0'}`;
+  $('#version').textContent = `学习时长统计系统 · ${appState.data?.version || '1.2.0'}`;
   const serviceMessage=appState.data?.status?.message || '';
   $('#service-notice').hidden=!serviceMessage;
   $('#service-notice').innerHTML=serviceMessage ? `${icon('info',15)}<span>${e(serviceMessage)}</span>` : '';
@@ -172,12 +212,12 @@ function renderApps() {
   const apps = appState.data?.config?.apps || [];
   const needle = appState.appSearch.toLowerCase();
   const filtered = apps.filter(app => `${app.name} ${app.path || ''} ${app.exe || ''}`.toLowerCase().includes(needle));
-  return heading('TOOLS FOR YOUR MIND','好工具，让学习更自在。','选择你希望记录的软件。只在它获得前台焦点时计时。',`<button class="btn" data-action="browse-app">${icon('plus',14)}手动添加</button><button class="btn btn-primary" data-action="scan">${icon('scan',14)}自动发现</button>`)+
-    `<div class="info-banner">${icon('info',15)}<span>自动发现会检查安装信息和开始菜单，不读取文档内容。找不到的软件可以手动选择 .exe 文件添加。</span></div><section class="card list-card"><div class="list-toolbar"><label class="search-box">${icon('search',14)}<input id="app-search" placeholder="搜索软件" aria-label="搜索软件" value="${e(appState.appSearch)}"></label><span class="count-badge">已启用 ${apps.filter(app=>app.enabled).length} / ${apps.length} 个</span></div><div id="app-list">${renderAppRows(filtered,apps.length)}</div></section>`;
+  return heading('TOOLS FOR YOUR MIND','好工具，让学习更自在。','选择你希望记录的软件。只在它获得前台焦点时计时。',`<button class="btn" data-action="scan">${icon('sparkle',14)}推荐软件</button><button class="btn btn-primary" data-action="open-app-picker">${icon('plus',14)}添加软件</button>`)+
+    `<div class="info-banner">${icon('info',15)}<span>打开“添加软件”即可搜索本机应用，点击图标或名称直接添加；不会读取文档内容。找不到时可手动选择 .exe。</span></div><section class="card list-card"><div class="list-toolbar"><label class="search-box">${icon('search',14)}<input id="app-search" placeholder="搜索软件" aria-label="搜索软件" value="${e(appState.appSearch)}"></label><span class="count-badge">已启用 ${apps.filter(app=>app.enabled).length} / ${apps.length} 个</span></div><div id="app-list">${renderAppRows(filtered,apps.length)}</div></section>`;
 }
 function renderAppRows(apps,totalCount) {
-  if (!apps.length) return emptyState(totalCount ? '没有找到匹配的软件' : '添加你的第一件学习工具',totalCount ? '换一个名称试试。' : '点击“自动发现”查找电脑上的学习软件，或手动添加。','apps');
-  return apps.map((app,index)=>`<div class="app-row${app.enabled ? '' : ' disabled'}">${avatar(app.name,'app',index)}<div class="app-info"><div class="app-name">${e(app.name)}</div><div class="app-path" title="${e(app.path || app.exe)}">${e(app.path || app.exe || '按应用身份匹配')}</div></div><span class="category-pill">${e(categoryName(app.category))}</span><button class="switch" role="switch" aria-checked="${!!app.enabled}" aria-label="${e(app.enabled ? '停用' : '启用')} ${e(app.name)}" data-action="toggle-app" data-id="${e(app.id)}"></button><button class="icon-button danger" data-action="remove-app" data-id="${e(app.id)}" aria-label="移除 ${e(app.name)}">${icon('trash',14)}</button></div>`).join('');
+  if (!apps.length) return emptyState(totalCount ? '没有找到匹配的软件' : '添加你的第一件学习工具',totalCount ? '换一个名称试试。' : '点击“添加软件”选择本机应用，也可以手动选择 .exe 文件。','apps');
+  return apps.map((app,index)=>`<div class="app-row${app.enabled ? '' : ' disabled'}">${appIcon(app)}<div class="app-info"><div class="app-name">${e(app.name)}</div><div class="app-path" title="${e(app.path || app.exe)}">${e(app.path || app.exe || '按应用身份匹配')}</div></div><span class="category-pill">${e(categoryName(app.category))}</span><button class="switch" role="switch" aria-checked="${!!app.enabled}" aria-label="${e(app.enabled ? '停用' : '启用')} ${e(app.name)}" data-action="toggle-app" data-id="${e(app.id)}"></button><button class="icon-button danger" data-action="remove-app" data-id="${e(app.id)}" aria-label="移除 ${e(app.name)}">${icon('trash',14)}</button></div>`).join('');
 }
 function renderWebsites() {
   const websites = appState.data?.config?.websites || [];
@@ -188,15 +228,19 @@ function renderWebsiteRows(websites,totalCount) {
   if (!websites.length) return emptyState(totalCount ? '没有找到匹配的网站' : '为学习留一份白名单',totalCount ? '换一个域名试试。' : '添加你常用的论文、代码或技术文档网站。','websites');
   return websites.map(site=>`<div class="app-row website-row${site.enabled === false ? ' disabled' : ''}">${avatar(site.domain,'website')}<div class="app-info"><div class="app-name">${e(site.domain)}</div><div class="app-path">域名及其子域名</div></div><span class="category-pill">${e(categoryName(site.category))}</span><button class="switch" role="switch" aria-checked="${site.enabled !== false}" aria-label="${site.enabled !== false ? '停用' : '启用'} ${e(site.domain)}" data-action="toggle-site" data-domain="${e(site.domain)}"></button><button class="icon-button danger" data-action="remove-site" data-domain="${e(site.domain)}" aria-label="移除 ${e(site.domain)}">${icon('trash',14)}</button></div>`).join('');
 }
+function sourceKindLabel(kind){return {app:'软件',website:'网站',document:'本地文件',manual:'手动修正'}[kind]||'学习来源';}
 function renderRecords() {
   const sessions = appState.data?.report?.sessions || [];
   return heading('MOMENTS THAT ADD UP','每一段时间，都有来处。','查看学习记录，或手动修正遗漏与误计的时长。',`<button class="btn" data-action="export">${icon('download',14)}导出 CSV</button><button class="btn btn-primary" data-action="manual">${icon('plus',14)}修正记录</button>`)+periodToolbar()+
-    `<section class="card list-card">${sessions.length ? `<table class="records-table"><thead><tr><th>学习来源</th><th>日期 / 时间</th><th>分类</th><th>时长</th><th aria-label="操作"></th></tr></thead><tbody>${sessions.map(row=>`<tr><td><span>${e(row.name)}</span>${row.manual ? '<span class="manual-badge">修正</span>' : row.pending ? '<span class="pending-badge">待确认</span>' : ''}</td><td class="time-cell">${e(formatStamp(row.start,true))}${row.manual ? '' : ` — ${e(formatStamp(row.end))}`}</td><td>${e(categoryName(row.category))}</td><td class="time-cell${Number(row.seconds)<0 ? ' negative' : ''}">${e(shortTime(row.seconds))}</td><td>${row.manual ? `<button class="icon-button danger" data-action="delete-manual" data-id="${e(row.id)}" aria-label="删除这条手动修正">${icon('trash',14)}</button>` : ''}</td></tr>`).join('')}</tbody></table><div class="record-info">显示 ${sessions.length} 条记录。待确认的空闲片段可能回扣；导出以本机保存的记录为准。</div>` : emptyState('这里会留下你的学习足迹','选定时间内暂无记录。打开已启用的软件开始学习，也可以添加手动修正。','records',`<button class="btn btn-soft" data-action="manual">添加手动记录</button>`)}</section>`;
+    `<section class="card list-card">${sessions.length ? `<table class="records-table"><thead><tr><th>学习来源</th><th>日期 / 时间</th><th>分类</th><th>时长</th><th aria-label="操作"></th></tr></thead><tbody>${sessions.map(row=>`<tr><td><span>${e(row.name)}</span><small class="record-kind">${e(sourceKindLabel(row.kind))}</small>${row.manual ? '<span class="manual-badge">修正</span>' : row.pending ? '<span class="pending-badge">待确认</span>' : ''}</td><td class="time-cell">${e(formatStamp(row.start,true))}${row.manual ? '' : ` — ${e(formatStamp(row.end))}`}</td><td>${e(categoryName(row.category))}</td><td class="time-cell${Number(row.seconds)<0 ? ' negative' : ''}">${e(shortTime(row.seconds))}</td><td>${row.manual ? `<button class="icon-button danger" data-action="delete-manual" data-id="${e(row.id)}" aria-label="删除这条手动修正">${icon('trash',14)}</button>` : ''}</td></tr>`).join('')}</tbody></table><div class="record-info">显示 ${sessions.length} 条记录。待确认的空闲片段可能回扣；导出以本机保存的记录为准。</div>` : emptyState('这里会留下你的学习足迹','选定时间内暂无记录。打开已启用的软件开始学习，也可以添加手动修正。','records',`<button class="btn btn-soft" data-action="manual">添加手动记录</button>`)}</section>`;
+}
+function localFilePermissionGuide(){
+  return `<section class="file-permission-guide" aria-label="浏览器本地文件阅读权限"><h3>${icon('folder',16)}浏览器阅读本地文件</h3><p>需要统计本地 PDF、电子书、文本、网页、表格或图片时，请在完成配对后，单独开启浏览器的文件访问权限。</p><ol><li><strong>Chrome：</strong>在地址栏打开 <code>chrome://extensions</code>，找到“学习时长统计系统 · 浏览器连接”，点击“详情”。</li><li><strong>Edge：</strong>在地址栏打开 <code>edge://extensions</code>，找到同一扩展，点击“详细信息”。</li><li>开启 <strong>“允许访问文件网址”</strong>（部分版本显示“允许访问文件 URL”）。也可从扩展弹窗打开对应的权限设置页。</li></ol><div class="file-permission-note"><strong>未授权：</strong>本地文件阅读不计时；已配对的普通 HTTP / HTTPS 学习网站仍按白名单正常统计。</div><p class="file-permission-privacy">是否已授权请查看扩展弹窗。本地文件只上报阅读类别，不传文件名、完整路径或文件正文。</p></section>`;
 }
 function renderSettings() {
   const config = appState.data?.config || {}, connected = !!appState.data?.status?.browser_connected;
   return heading('MAKE IT YOURS','按你的节奏，安静记录。','不打扰专注，也不让数据离开你的电脑。')+
-    `<div class="setting-grid"><div><section class="card settings-card"><h2>统计偏好</h2><div class="setting-row"><div><div class="setting-row-title">登录 Windows 后自动启动</div><div class="setting-row-note">在系统托盘中运行，随时开始或暂停统计。</div></div><button class="switch" role="switch" aria-checked="${!!config.autostart}" aria-label="登录 Windows 后自动启动" data-action="autostart"></button></div><div class="setting-row"><div><div class="setting-row-title">键鼠空闲回扣</div><div class="setting-row-note">连续 3 分钟无键盘或鼠标活动，回扣这段空闲时间；恢复操作后继续统计。</div></div><span class="setting-value">3 分钟</span></div><div class="setting-row"><div><div class="setting-row-title">只记录前台窗口</div><div class="setting-row-note">后台 Agent 执行、锁屏和休眠时间不计入。</div></div><span class="setting-value">已启用</span></div><div class="setting-row"><div><div class="setting-row-title">自然日划分</div><div class="setting-row-note">所有日期和跨午夜记录统一按北京时间计算。</div></div><span class="setting-value">UTC +8</span></div></section><section class="card settings-card"><h2>你的数据，留在你的电脑。</h2><div class="privacy-grid"><div class="privacy-item">${icon('shield',16)}<span>只保存应用或网站标识与时长，不收集键盘内容、屏幕截图或文档正文。</span></div><div class="privacy-item">${icon('folder',16)}<span>学习记录保存在本机。代码仓库不包含你的统计记录、应用清单或配对码。</span></div></div><div class="extension-actions"><button class="btn" data-action="open-data">${icon('folder',14)}打开数据目录</button><button class="btn" data-action="export">${icon('download',14)}导出记录</button></div></section><section class="card settings-card"><h2>退出程序</h2><p class="field-note">关闭窗口会留在系统托盘继续统计。完全退出后，统计暂停至下次启动；未确认片段会丢弃。</p><button class="btn" style="margin-top:16px" data-action="quit">完全退出</button></section></div><div><section class="card settings-card"><div class="extension-symbol">${icon('websites',25)}</div><h2 class="extension-title">把学习网页，也记录下来。</h2><p class="extension-copy">连接 Chrome 或 Edge 扩展，仅把当前活动标签页的域名发送给本机程序。</p><div id="browser-connection-status" class="connection-status" style="margin-top:16px;color:#6e6e73"><span class="status-dot ${connected ? 'green' : 'gray'}"></span>${connected ? '扩展已连接' : '等待扩展连接'}</div><ol class="extension-steps"><li><strong>打开扩展目录。</strong><br>点击下方按钮，定位到本程序附带的扩展文件。</li><li><strong>在浏览器中加载扩展。</strong><br>打开扩展管理页，启用开发者模式，选择“加载已解压的扩展”，选中该目录。</li><li><strong>完成本机配对。</strong><br>获取配对码，在扩展面板中填写，然后连接。Chrome 与 Edge 可分别配置。</li></ol><div class="extension-actions"><button class="btn btn-primary" data-action="open-extension">${icon('folder',14)}打开扩展目录</button><button class="btn" data-action="show-token">${icon('link',14)}${appState.browserSetup ? '隐藏配对码' : '获取配对码'}</button></div>${appState.browserSetup ? `<div class="token-box"><label>本机配对码 · 请勿分享</label><code>${e(appState.browserSetup.token)}</code><div class="field-note">本机端口：${e(appState.browserSetup.port)}</div><button class="btn btn-soft" data-action="copy-token">${icon('copy',13)}复制配对码</button></div>` : ''}<p class="field-note" style="margin-top:20px">未连接扩展时，桌面软件仍可正常统计；浏览器时间暂不计入。</p></section></div></div>`;
+    `<div class="setting-grid"><div><section class="card settings-card"><h2>统计偏好</h2><div class="setting-row"><div><div class="setting-row-title">登录 Windows 后自动启动</div><div class="setting-row-note">在系统托盘中运行，随时开始或暂停统计。</div></div><button class="switch" role="switch" aria-checked="${!!config.autostart}" aria-label="登录 Windows 后自动启动" data-action="autostart"></button></div><div class="setting-row"><div><div class="setting-row-title">键鼠空闲回扣</div><div class="setting-row-note">连续 3 分钟无键盘或鼠标活动，回扣这段空闲时间；恢复操作后继续统计。</div></div><span class="setting-value">3 分钟</span></div><div class="setting-row"><div><div class="setting-row-title">只记录前台窗口</div><div class="setting-row-note">后台 Agent 执行、锁屏和休眠时间不计入。</div></div><span class="setting-value">已启用</span></div><div class="setting-row"><div><div class="setting-row-title">自然日划分</div><div class="setting-row-note">所有日期和跨午夜记录统一按北京时间计算。</div></div><span class="setting-value">UTC +8</span></div></section><section class="card settings-card"><h2>你的数据，留在你的电脑。</h2><div class="privacy-grid"><div class="privacy-item">${icon('shield',16)}<span>只保存应用或网站标识与时长，不收集键盘内容、屏幕截图或文档正文。</span></div><div class="privacy-item">${icon('folder',16)}<span>学习记录保存在本机。代码仓库不包含你的统计记录、应用清单或配对码。</span></div></div><div class="extension-actions"><button class="btn" data-action="open-data">${icon('folder',14)}打开数据目录</button><button class="btn" data-action="export">${icon('download',14)}导出记录</button></div></section><section class="card settings-card"><h2>退出程序</h2><p class="field-note">关闭窗口会留在系统托盘继续统计。完全退出后，统计暂停至下次启动；未确认片段会丢弃。</p><button class="btn" style="margin-top:16px" data-action="quit">完全退出</button></section></div><div><section class="card settings-card"><div class="extension-symbol">${icon('websites',25)}</div><h2 class="extension-title">把学习网页，也记录下来。</h2><p class="extension-copy">连接 Chrome 或 Edge 扩展，将当前活动标签页的域名，或已授权的本地文件阅读类别发送给本机程序。</p><div id="browser-connection-status" class="connection-status" style="margin-top:16px;color:#6e6e73"><span class="status-dot ${connected ? 'green' : 'gray'}"></span>${connected ? '扩展已连接' : '等待扩展连接'}</div><ol class="extension-steps"><li><strong>打开扩展目录。</strong><br>点击下方按钮，定位到本程序附带的扩展文件。</li><li><strong>在浏览器中加载扩展。</strong><br>打开扩展管理页，启用开发者模式，选择“加载已解压的扩展”，选中该目录。</li><li><strong>完成本机配对。</strong><br>获取配对码，在扩展面板中填写，然后连接。Chrome 与 Edge 可分别配置。</li></ol>${localFilePermissionGuide()}<div class="extension-actions"><button class="btn btn-primary" data-action="open-extension">${icon('folder',14)}打开扩展目录</button><button class="btn" data-action="show-token">${icon('link',14)}${appState.browserSetup ? '隐藏配对码' : '获取配对码'}</button></div>${appState.browserSetup ? `<div class="token-box"><label>本机配对码 · 请勿分享</label><code>${e(appState.browserSetup.token)}</code><div class="field-note">本机端口：${e(appState.browserSetup.port)}</div><button class="btn btn-soft" data-action="copy-token">${icon('copy',13)}复制配对码</button></div>` : ''}<p class="field-note" style="margin-top:20px">未连接扩展时，桌面软件仍可正常统计；浏览器时间暂不计入。</p></section></div></div>`;
 }
 function render() {
   updateChrome();
@@ -232,29 +276,82 @@ async function refresh(forceRender = false) {
     }
   } finally { appState.busy = false; }
 }
-function closeModal() { $('#modal-root').innerHTML = ''; }
-function showModal(title,body,footer,wide = false) {
+function closeModal() { appPicker.open=false;appPicker.request++;$('#modal-root').innerHTML = ''; }
+function showModal(title,body,footer,wide = false,kind='generic') {
+  if(kind!=='app-picker'){appPicker.open=false;appPicker.request++;}
   $('#modal-root').innerHTML = `<div class="modal-overlay"><section class="modal${wide ? ' wide' : ''}" role="dialog" aria-modal="true" aria-labelledby="modal-title"><div class="modal-head"><h2 id="modal-title">${e(title)}</h2><button class="icon-button" data-action="close-modal" aria-label="关闭弹窗">${icon('close',17)}</button></div><div class="modal-body">${body}</div>${footer ? `<div class="modal-footer">${footer}</div>` : ''}</section></div>`;
   setTimeout(()=>$('.modal input:not([type=checkbox]),.modal .btn,.modal-head .icon-button')?.focus(),30);
 }
 function confirmAction(title,description,action,attributes = '') {
   showModal(title,`<p class="modal-description">${e(description)}</p>`,`<button class="btn" data-action="close-modal">取消</button><button class="btn btn-danger" data-action="${action}" ${attributes}>确认${title.startsWith('删除') ? '删除' : title.startsWith('退出') ? '退出' : '移除'}</button>`);
 }
-async function scanApps() {
-  showModal('发现你的学习工具',`<p class="modal-description">正在检查已安装应用、开始菜单和常见安装目录，不读取文档内容。</p><div class="loading-inline"><div class="loader"></div>正在发现学习软件…</div>`,`<button class="btn" data-action="close-modal">关闭</button>`,true);
-  try {
-    const results = await api('scan_apps');
-    appState.scanResults = (Array.isArray(results) ? results : results.apps || []).filter((app,index,list)=>list.findIndex(other=>String(other.id)===String(app.id))===index);
-    appState.scanResults.sort((a,b)=>Number(b.suggested)-Number(a.suggested)||String(a.name).localeCompare(String(b.name),'zh-CN'));
-    if (!$('#modal-root').children.length) return;
-    const known = new Set((appState.data?.config?.apps || []).map(app=>String(app.id)));
-    showModal('发现你的学习工具',`<p class="modal-description">发现 ${appState.scanResults.length} 个候选。勾选要纳入统计的软件，已有配置会保留。</p><div class="scan-tools"><label class="search-box">${icon('search',14)}<input id="scan-search" placeholder="搜索候选软件" aria-label="搜索候选软件"></label><span class="count-badge">推荐的软件已预选</span></div><div class="scan-list">${appState.scanResults.length ? appState.scanResults.map(app=>`<label class="scan-row" data-search="${e(`${app.name} ${app.path || app.exe || ''}`.toLowerCase())}"><input type="checkbox" data-scan-id="${e(app.id)}" ${known.has(String(app.id)) || app.suggested || app.enabled ? 'checked' : ''} ${known.has(String(app.id)) ? 'disabled' : ''}><div class="app-info"><div class="app-name">${e(app.name)}</div><div class="app-path" title="${e(app.path || app.exe)}">${e(app.path || app.exe || '应用身份')}</div></div>${known.has(String(app.id)) ? '<span class="scan-tag">已添加</span>' : app.suggested ? '<span class="scan-tag">推荐</span>' : ''}</label>`).join('') : '<div class="notice-empty" style="padding:24px">未发现候选软件，你仍可通过“手动添加”选择应用文件。</div>'}</div>`,`<span class="left-note">只添加你选择的软件</span><button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="save-scan">添加所选软件</button>`,true);
-  } catch (error) {
-    if ($('#modal-root').children.length) showModal('自动发现暂未完成',`<div class="error-panel">${e(error.message)}</div><p class="field-note">你仍可手动选择应用文件添加。</p>`,`<button class="btn" data-action="close-modal">关闭</button><button class="btn btn-primary" data-action="scan">重试</button>`);
-  }
+function pickerCandidates(){
+  const needle=appPicker.search.trim().toLocaleLowerCase();
+  return appPicker.apps.filter(app=>(appPicker.filter!=='recommended'||app.suggested)&&(!needle||`${app.name||''} ${app.exe||''} ${app.path||''}`.toLocaleLowerCase().includes(needle)));
+}
+function pickerRow(app){
+  const existing=(appState.data?.config?.apps||[]).find(item=>isSameApp(item,app));
+  const blocked=appBlockedReason(app),saving=appPicker.savingIds.has(String(app.id));
+  const detail=blocked||(existing?(existing.enabled===false?'已添加 · 已停用，可在软件列表中启用':'已添加到学习统计'):categoryName(app.category));
+  const disabled=!!existing||!!blocked||saving;
+  return `<button type="button" class="app-picker-row${existing?' is-added':''}${blocked?' is-blocked':''}" data-action="add-installed-app" data-id="${e(app.id)}" ${disabled?'disabled':''} aria-label="${e(`${app.name}，${detail}`)}" title="${e(app.path||app.exe||'')}">${appIcon(app)}<span class="picker-app-copy"><strong>${e(app.name||app.exe||'未命名应用')}</strong><span>${e(detail)}</span></span><span class="picker-row-state">${saving?'<span class="picker-mini-loader"></span><span>添加中</span>':existing?`${icon('check',16)}<span>已添加</span>`:blocked?`${icon('info',16)}<span>不直接添加</span>`:`${icon('plus',16)}<span>添加</span>`}</span></button>`;
+}
+function updatePickerResults(){
+  if(!appPicker.open)return;
+  const list=$('#app-picker-results');if(!list)return;
+  const candidates=pickerCandidates();
+  const count=$('#app-picker-count');if(count)count.textContent=appPicker.loading?'正在读取本机应用…':`${candidates.length} 个应用`;
+  $$('.modal [data-action="picker-refresh"]').forEach(button=>button.disabled=appPicker.loading||appPicker.savingIds.size>0);
+  $$('.modal [data-action="browse-app"]').forEach(button=>button.disabled=appPicker.savingIds.size>0);
+  $$('[data-action="picker-filter"]').forEach(button=>{const active=button.dataset.value===appPicker.filter;button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));});
+  const announcement=$('#app-picker-announcement');if(announcement)announcement.textContent=appPicker.lastAdded?`已添加 ${appPicker.lastAdded}。可以继续添加其他软件。`:'';
+  if(appPicker.loading){list.innerHTML='<div class="loading-inline"><div class="loader"></div>正在读取已安装应用和开始菜单…</div>';return;}
+  if(appPicker.error){list.innerHTML=`<div class="picker-error"><div class="error-panel">${e(appPicker.error)}</div><p>暂时无法列出本机应用，你仍可手动选择 .exe 文件。</p><button class="btn btn-soft" data-action="picker-refresh">重新读取</button></div>`;return;}
+  list.innerHTML=candidates.length?candidates.map(pickerRow).join(''):`<div class="picker-empty">${icon('search',28)}<strong>${appPicker.search?'没有找到匹配的软件':appPicker.filter==='recommended'?'暂未找到推荐学习软件':'暂未发现可列出的应用'}</strong><p>${appPicker.search?'换一个名称、程序名或路径搜索，或在下方手动选择 .exe。':'切换到全部应用，或在下方手动选择 .exe 文件。'}</p></div>`;
+}
+function pickerShell(){
+  return `<p class="modal-description">点击图标或名称即可加入学习统计，可连续添加多个软件。</p><div class="picker-toolbar"><label class="search-box">${icon('search',16)}<input id="app-picker-search" placeholder="搜索应用名称、程序名或路径" aria-label="搜索本机应用" value="${e(appPicker.search)}" autocomplete="off" spellcheck="false"></label><button class="icon-button" data-action="picker-refresh" aria-label="重新读取本机应用" title="重新读取本机应用">${icon('scan',18)}</button></div><div class="picker-filter-row"><div class="segmented" role="group" aria-label="应用筛选"><button data-action="picker-filter" data-value="all" class="${appPicker.filter==='all'?'active':''}" aria-pressed="${appPicker.filter==='all'}">全部应用</button><button data-action="picker-filter" data-value="recommended" class="${appPicker.filter==='recommended'?'active':''}" aria-pressed="${appPicker.filter==='recommended'}">推荐学习软件</button></div><span id="app-picker-count" class="count-badge"></span></div><div class="picker-browser-note">${icon('websites',15)}<span>Chrome/Edge 通过扩展统计白名单网站与已授权的本地文件，不按整个浏览器计时。</span><button class="btn-text" data-action="picker-websites">设置网站</button></div><div id="app-picker-announcement" class="picker-announcement" role="status"></div><div id="app-picker-results" class="app-picker-results"></div>`;
+}
+async function openAppPicker(filter='all'){
+  appPicker.open=true;appPicker.filter=filter==='recommended'?'recommended':'all';appPicker.search='';appPicker.lastAdded='';
+  showModal('添加学习软件',pickerShell(),`<span class="left-note">找不到应用？</span><button class="btn" data-action="browse-app">${icon('folder',14)}选择 .exe 文件</button><button class="btn btn-soft" data-action="close-modal">完成</button>`,true,'app-picker');
+  await loadInstalledApps();
+}
+async function loadInstalledApps(){
+  if(!appPicker.open||appPicker.savingIds.size){updatePickerResults();return;}
+  const request=++appPicker.request;appPicker.loading=true;appPicker.error='';updatePickerResults();
+  try{
+    const result=await api('list_installed_apps');
+    if(!appPicker.open||request!==appPicker.request)return;
+    const apps=Array.isArray(result)?result:(Array.isArray(result?.apps)?result.apps:[]),ids=new Set(),paths=new Set();
+    appPicker.apps=apps.filter(app=>{
+      if(!app||typeof app!=='object'||!app.id)return false;
+      const id=String(app.id),path=appPathKey(app);if(ids.has(id)||(path&&paths.has(path)))return false;ids.add(id);if(path)paths.add(path);
+      const data=safePngIcon(app.icon);if(data){appIconCache.set(id,data);if(path)appIconCache.set(path,data);}return true;
+    }).sort((a,b)=>Number(!!appBlockedReason(a))-Number(!!appBlockedReason(b))||Number(!!b.suggested)-Number(!!a.suggested)||String(a.name).localeCompare(String(b.name),'zh-CN'));
+  }catch(error){if(appPicker.open&&request===appPicker.request)appPicker.error=error.message||'读取本机应用失败。';}
+  finally{if(appPicker.open&&request===appPicker.request){appPicker.loading=false;updatePickerResults();}}
+}
+async function addInstalledApp(id){
+  if(!appPicker.open||appPicker.loading||appPicker.savingIds.has(String(id)))return;
+  const app=appPicker.apps.find(item=>String(item.id)===String(id));if(!app)throw new Error('应用列表已更新，请重新选择。');
+  const blocked=appBlockedReason(app);if(blocked)throw new Error(blocked+'。');
+  const current=appState.data?.config?.apps||[];
+  if(current.some(item=>isSameApp(item,app))){updatePickerResults();return;}
+  appPicker.savingIds.add(String(app.id));updatePickerResults();
+  const operation=appPicker.writeQueue.then(async()=>{
+    const latest=appState.data?.config?.apps||[];
+    if(latest.some(item=>isSameApp(item,app)))return;
+    await persistApps([...latest,{...app,enabled:true}]);
+    appPicker.lastAdded=app.name;toast(`已添加 ${app.name}。`);
+  });
+  appPicker.writeQueue=operation.catch(()=>{});
+  try{
+    await operation;
+  }finally{appPicker.savingIds.delete(String(app.id));updatePickerResults();}
 }
 function manualModal() {
-  showModal('手动修正学习时长',`<p class="modal-description">正数补记，负数扣减。修正会单独保留，不改写自动记录，之后可以删除。</p><form id="manual-form"><div class="form-grid"><div class="form-field"><label for="manual-date">日期</label><input class="text-input" id="manual-date" type="date" value="${dateKey()}" max="${dateKey()}" required></div><div class="form-field"><label for="manual-minutes">修正分钟数</label><input class="text-input" id="manual-minutes" type="number" step="0.1" placeholder="例如 30 或 -10" required></div><div class="form-field full"><label for="manual-name">记录名称</label><input class="text-input" id="manual-name" placeholder="例如：补记论文阅读" maxlength="100" required></div><div class="form-field full"><label for="manual-category">分类</label><select class="select-input" id="manual-category"><option value="research">论文研究</option><option value="coding">编程开发</option><option value="notes">笔记整理</option><option value="ai">AI 助手</option><option value="other">其他学习</option></select></div></div><p class="field-note">手动修正不受三分钟空闲规则影响。负数扣减应与当天已记录的时长相符。</p></form>`,`<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="save-manual">保存修正</button>`);
+  showModal('手动修正学习时长',`<p class="modal-description">正数补记，负数扣减。修正会单独保留，不改写自动记录，之后可以删除。</p><form id="manual-form"><div class="form-grid"><div class="form-field"><label for="manual-date">日期</label><input class="text-input" id="manual-date" type="date" value="${dateKey()}" max="${dateKey()}" required></div><div class="form-field"><label for="manual-minutes">修正分钟数</label><input class="text-input" id="manual-minutes" type="number" step="0.1" placeholder="例如 30 或 -10" required></div><div class="form-field full"><label for="manual-name">记录名称</label><input class="text-input" id="manual-name" placeholder="例如：补记论文阅读" maxlength="100" required></div><div class="form-field full"><label for="manual-category">分类</label><select class="select-input" id="manual-category"><option value="research">论文研究</option><option value="coding">编程开发</option><option value="notes">笔记整理</option><option value="ai">AI 助手</option><option value="本地文件阅读">本地文件阅读</option><option value="other">其他学习</option></select></div></div><p class="field-note">手动修正不受三分钟空闲规则影响。负数扣减应与当天已记录的时长相符。</p></form>`,`<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="save-manual">保存修正</button>`);
 }
 async function browseApp() {
   const app = await api('browse_app');
@@ -263,7 +360,11 @@ async function browseApp() {
   appState.browsedApp = app;
   showModal('添加学习软件',`<div class="form-grid"><div class="form-field full"><label for="new-app-name">显示名称</label><input class="text-input" id="new-app-name" value="${e(app.name)}" maxlength="80" required></div><div class="form-field full"><label for="new-app-category">分类</label><select class="select-input" id="new-app-category"><option value="coding">编程开发</option><option value="ai">AI 助手</option><option value="research">论文研究</option><option value="notes">笔记整理</option><option value="other">其他学习</option></select></div></div><p class="field-note" style="word-break:break-all;margin-top:20px">${e(app.path || app.exe)}</p>`,`<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" data-action="save-browsed-app">添加软件</button>`);
 }
-async function persistApps(apps) { await api('save_apps',apps); await refresh(true); }
+async function persistApps(apps) {
+  const clean=apps.map(serializableApp);await api('save_apps',clean);
+  if(appState.data?.config)appState.data.config.apps=clean;
+  await refresh(true);
+}
 async function persistSites(websites) { await api('save_websites',websites); await refresh(true); }
 async function runAction(button) {
   const action = button.dataset.action;
@@ -283,16 +384,13 @@ async function runAction(button) {
       }
       case 'go-settings': location.hash='settings'; break;
       case 'export': { const result=await api('export_csv',params()); if(result?.ok === false || result?.cancelled) break; if(result?.ok || result?.path) toast('CSV 已导出'+(result.path ? `：${result.path}` : '。')); break; }
-      case 'scan': await scanApps();break;
-      case 'save-scan': {
-        const chosen=new Set($$('[data-scan-id]:checked:not(:disabled)').map(input=>input.dataset.scanId));
-        const apps=[...(appState.data?.config?.apps || [])];
-        const known=new Set(apps.map(app=>String(app.id)));
-        let added=0;
-        for(const app of appState.scanResults) if(chosen.has(String(app.id))&&!known.has(String(app.id))) {apps.push({...app,enabled:true});known.add(String(app.id));added++;}
-        await persistApps(apps);closeModal();toast(added ? `已添加 ${added} 个学习软件。` : '已有软件配置已保留。');break;
-      }
-      case 'browse-app': await browseApp();break;
+      case 'scan': await openAppPicker('recommended');break;
+      case 'open-app-picker': await openAppPicker('all');break;
+      case 'picker-refresh': await loadInstalledApps();break;
+      case 'picker-filter': appPicker.filter=button.dataset.value==='recommended'?'recommended':'all';updatePickerResults();break;
+      case 'add-installed-app': await addInstalledApp(button.dataset.id);break;
+      case 'picker-websites': closeModal();location.hash='websites';break;
+      case 'browse-app': if(appPicker.savingIds.size)throw new Error('正在保存已选择的软件，请稍后再手动添加。');await browseApp();break;
       case 'save-browsed-app': {
         const name=$('#new-app-name').value.trim();if(!name)throw new Error('请填写软件名称。');
         const app={...appState.browsedApp,name,category:$('#new-app-category').value,enabled:true};
@@ -352,9 +450,10 @@ document.addEventListener('input',event=>{
   if(event.target.id==='site-domain')appState.siteDraft.domain=event.target.value;
   if(event.target.id==='app-search'){appState.appSearch=event.target.value;const apps=appState.data?.config?.apps||[];$('#app-list').innerHTML=renderAppRows(apps.filter(app=>`${app.name} ${app.path||''} ${app.exe||''}`.toLowerCase().includes(appState.appSearch.toLowerCase())),apps.length);}
   if(event.target.id==='site-search'){appState.siteSearch=event.target.value;const websites=appState.data?.config?.websites||[];$('#website-list').innerHTML=renderWebsiteRows(websites.filter(site=>site.domain.toLowerCase().includes(appState.siteSearch.toLowerCase())),websites.length);}
-  if(event.target.id==='scan-search'){const value=event.target.value.toLowerCase();$$('.scan-row').forEach(row=>row.hidden=!row.dataset.search.includes(value));}
+  if(event.target.id==='app-picker-search'){appPicker.search=event.target.value;updatePickerResults();}
 });
 document.addEventListener('change',event=>{if(event.target.id==='site-category')appState.siteDraft.category=event.target.value;});
+document.addEventListener('error',event=>{if(event.target?.hasAttribute?.('data-app-icon'))event.target.remove();},true);
 function showChartTooltip(target){
   const tooltip=$('#chart-tooltip');if(!tooltip||!target?.dataset.chartTip)return;
   tooltip.textContent=target.dataset.chartTip;tooltip.hidden=false;
@@ -383,7 +482,7 @@ let demoPaused=false;
 function demoReport(options={range:'today'}) {
   const today=dateKey();
   const calendar=StudyCharts.buildCalendar([],[],{...options,today});
-  const names=[['demo-vscode','Visual Studio Code','app','coding',5040],['demo-codex','Codex','app','ai',3780],['demo-zotero','Zotero','app','research',2280],['arxiv.org','arxiv.org','website','research',1320],['demo-obsidian','Obsidian','app','notes',900]];
+  const names=[['demo-vscode','Visual Studio Code','app','coding',5040],['demo-codex','Codex','app','ai',3780],['demo-zotero','Zotero','app','research',2280],['arxiv.org','arxiv.org','website','research',1320],['demo-obsidian','Obsidian','app','notes',600],['file:edge:pdf','Edge · 本地 PDF','document','本地文件阅读',300]];
   const daily=[],sessions=[],items=new Map();
   let ident=0,total=0,pending=0;
   for(const day of calendar.days){
@@ -413,7 +512,7 @@ function demoReport(options={range:'today'}) {
   return {total_seconds:total,confirmed_seconds:total-pending,pending_seconds:pending,items:[...items.values()],daily,sessions:sessions.sort((a,b)=>b.start-a.start)};
 }
 const demoApi={
-  get_state:async(options)=>({version:'1.1.0 · 演示',config:demoConfig,status:{paused:demoPaused,idle_seconds:38,state:'active',current_name:'Visual Studio Code',browser_connected:true},report:demoReport(options)}),
-  set_paused:async value=>{demoPaused=value;return{ok:true};},scan_apps:async()=>demoConfig.apps,save_apps:async apps=>{demoConfig.apps=apps;return{ok:true};},browse_app:async()=>null,save_websites:async sites=>{demoConfig.websites=sites;return{ok:true};},add_manual:async()=>{throw new Error('演示界面不保存记录。');},delete_manual:async()=>{throw new Error('演示界面不修改记录。');},export_csv:async()=>{throw new Error('演示界面不导出数据。');},set_autostart:async value=>{demoConfig.autostart=value;return{ok:true};},get_browser_setup:async()=>({token:'DEMO-ONLY-NOT-A-REAL-TOKEN',port:47831,extension_path:'演示目录'}),open_data_folder:async()=>{throw new Error('请在桌面程序中打开本机目录。');},open_extension_folder:async()=>{throw new Error('请在桌面程序中打开扩展目录。');},quit_app:async()=>{throw new Error('此处是演示界面。');}
+  get_state:async(options)=>({version:'1.2.0 · 演示',config:demoConfig,status:{paused:demoPaused,idle_seconds:38,state:'active',current_name:'Visual Studio Code',browser_connected:true},report:demoReport(options)}),
+  set_paused:async value=>{demoPaused=value;return{ok:true};},scan_apps:async()=>demoConfig.apps,list_installed_apps:async()=>[...demoConfig.apps.map(app=>({...app,suggested:true})),{id:'demo-reader',name:'示例阅读器',path:'C:\\Demo\\Reader.exe',exe:'Reader.exe',category:'reading',suggested:true,enabled:false}],save_apps:async apps=>{demoConfig.apps=apps;return{ok:true};},browse_app:async()=>null,save_websites:async sites=>{demoConfig.websites=sites;return{ok:true};},add_manual:async()=>{throw new Error('演示界面不保存记录。');},delete_manual:async()=>{throw new Error('演示界面不修改记录。');},export_csv:async()=>{throw new Error('演示界面不导出数据。');},set_autostart:async value=>{demoConfig.autostart=value;return{ok:true};},get_browser_setup:async()=>({token:'DEMO-ONLY-NOT-A-REAL-TOKEN',port:47831,extension_path:'演示目录'}),open_data_folder:async()=>{throw new Error('请在桌面程序中打开本机目录。');},open_extension_folder:async()=>{throw new Error('请在桌面程序中打开扩展目录。');},quit_app:async()=>{throw new Error('此处是演示界面。');}
 };
 if(DEMO)start();else if(window.pywebview?.api)start();else setTimeout(()=>{if(!started){$('#content').innerHTML='<div class="loading-screen"><span style="color:#a4b1c7">'+icon('apps',36)+'</span><h2>请从桌面程序打开。</h2><p>学习记录由本机服务提供，单独打开页面不会启动统计。</p></div>';}},5000);

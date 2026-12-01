@@ -69,6 +69,44 @@ def test_browser_cannot_be_whitelisted_as_entire_app(service, tmp_path):
         allow_app(service, tmp_path / "chrome.exe")
 
 
+@pytest.mark.parametrize("browser,exe,label", [("edge", "msedge.exe", "Edge"), ("chrome", "chrome.exe", "Chrome")])
+def test_reading_to_website_to_video_through_timer_report_and_csv(service, tmp_path, monkeypatch, browser, exe, label):
+    start, end = day_bounds("2026-11-04")
+    foreground = snapshot(tmp_path / exe)
+    for second, (domain, document) in enumerate([
+        (None, "pdf"), (None, "pdf"), ("github.com", None), ("bilibili.com", None),
+        (None, "text"), (None, None), (None, None),
+    ]):
+        service.browser.accept({"browser": browser, "focused": True, "domain": domain, "local_document": document})
+        service.engine.tick(start + second, 0, service._source(foreground))
+    options = {"range": "custom", "start": "2026-11-04", "end": "2026-11-04"}
+    report = service.get_state(options)["report"]
+    assert report["confirmed_seconds"] == 4
+    assert [(row["name"], row["kind"], row["seconds"]) for row in report["sessions"]] == [
+        (label + " · 本地文本", "document", 1), ("github.com", "website", 1),
+        (label + " · 本地 PDF", "document", 2),
+    ]
+    export = tmp_path / "reading.csv"
+    service.window = SimpleNamespace(create_file_dialog=lambda *args, **kwargs: (str(export),))
+    monkeypatch.setitem(sys.modules, "webview", SimpleNamespace(FileDialog=SimpleNamespace(SAVE=1)))
+    assert service.export_csv(options)["ok"]
+    with export.open(encoding="utf-8-sig", newline="") as stream:
+        rows = list(csv.reader(stream))
+    assert len(rows) == 4
+    assert rows[-1][2:6] == [label + " · 本地 PDF", "document", "本地文件阅读", "2.0"]
+
+
+def test_uninterrupted_local_reading_rolls_back_at_three_minutes(service, tmp_path):
+    service.browser.accept({"browser": "edge", "focused": True, "local_document": "pdf"})
+    source = service._source(snapshot(tmp_path / "msedge.exe"))
+    assert source["kind"] == "document"
+    for second in range(180):
+        service.engine.tick(second, second, source)
+    assert service.store.report(0, 200, service.engine.pending())["pending_seconds"] == 179
+    service.engine.tick(180, 180, source)
+    assert service.store.report(0, 200, service.engine.pending())["total_seconds"] == 0
+
+
 def test_failed_monitor_sample_breaks_observation_not_just_pending(service, tmp_path):
     path = tmp_path / "code.exe"
     allow_app(service, path)

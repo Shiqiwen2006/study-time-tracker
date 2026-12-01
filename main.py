@@ -18,7 +18,8 @@ def main():
     mutex_name = 'StudyTimeTracker' + ('-test' if args.data_dir else '')
     mutex = single_instance(mutex_name)
     if mutex is False:
-        ctypes.windll.user32.MessageBoxW(None, '程序已在运行，请从系统托盘打开。', '学习时长统计系统', 0x40)
+        if not args.background:
+            ctypes.windll.user32.MessageBoxW(None, '程序已在运行，请从系统托盘打开。', '学习时长统计系统', 0x40)
         return
     resources = Path(getattr(sys, '_MEIPASS', Path(__file__).resolve().parent))
     data_dir = args.data_dir or Path(os.environ['LOCALAPPDATA']) / 'StudyTimeTracker'
@@ -30,7 +31,7 @@ def main():
     service = Service(data_dir, resources, test_mode=bool(args.data_dir))
     # A narrow facade avoids exposing native handles, tokens or internal service
     # objects through pywebview's recursive object inspection.
-    api_names = ('get_state', 'set_paused', 'scan_apps', 'save_apps', 'browse_app',
+    api_names = ('get_state', 'set_paused', 'scan_apps', 'list_installed_apps', 'save_apps', 'browse_app',
         'save_websites', 'add_manual', 'delete_manual', 'export_csv', 'set_autostart',
         'get_browser_setup', 'open_data_folder', 'open_extension_folder', 'quit_app')
     api = SimpleNamespace(**{name: getattr(service, name) for name in api_names})

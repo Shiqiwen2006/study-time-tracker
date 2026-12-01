@@ -44,8 +44,8 @@ def _chunks(start: float, end: float):
 
 def _source(source: dict) -> dict:
     kind = source.get("kind")
-    if kind not in ("app", "website"):
-        raise ValueError("来源类型必须是 app 或 website")
+    if kind not in ("app", "website", "document"):
+        raise ValueError("无法识别学习来源类型")
     return {
         "id": _text(source.get("id", ""), "来源标识"),
         "name": _text(source.get("name", ""), "来源名称"),

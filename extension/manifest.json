@@ -1,11 +1,11 @@
 {
   "manifest_version": 3,
   "name": "学习时长统计系统 · 浏览器连接",
-  "version": "1.0.0",
-  "description": "向本机学习时长统计系统报告当前前台标签页的域名，不传输完整网址、标题或网页内容。",
+  "version": "1.1.0",
+  "description": "向本机报告前台网页域名或已允许的本地阅读文件类别，不传输网址、文件路径、文件名或内容。",
   "minimum_chrome_version": "120",
   "permissions": ["storage", "tabs", "alarms"],
-  "host_permissions": ["http://127.0.0.1/*"],
+  "host_permissions": ["http://127.0.0.1/*", "file:///*"],
   "background": {
     "service_worker": "background.js",
     "type": "module"

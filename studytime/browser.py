@@ -1,13 +1,24 @@
-"""Authenticated loopback receiver. Current host only, held in RAM for five seconds."""
+"""Authenticated loopback receiver for a domain or a coarse local document type."""
 from __future__ import annotations
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import threading
 import time
+from typing import NamedTuple
+from . import __version__
 from .config import normalize_domain
 
 PORT = 47831
+LOCAL_DOCUMENT_NAMES = {
+    'pdf': '本地 PDF', 'ebook': '本地电子书', 'text': '本地文本',
+    'web': '本地网页', 'table': '本地表格', 'image': '本地图片',
+}
+
+
+class Activity(NamedTuple):
+    domain: str | None
+    local_document: str | None
 
 class BrowserBridge:
     def __init__(self, token):
@@ -21,18 +32,30 @@ class BrowserBridge:
         if not isinstance(body, dict) or body.get('browser') not in ('chrome', 'edge'):
             raise ValueError('invalid browser')
         domain = body.get('domain')
+        document = body.get('local_document')
+        if document is not None and (
+            not isinstance(document, str) or document not in LOCAL_DOCUMENT_NAMES or domain is not None
+        ):
+            raise ValueError('invalid local document activity')
         if domain is not None:
             domain = normalize_domain(domain)
-        focused = body.get('focused') is True and body.get('incognito') is not True
+        focused = body.get('focused') is True and body.get('incognito', False) is False
         with self.lock:
-            self.states[body['browser']] = {'domain': domain if focused else None, 'focused': focused, 'received': time.monotonic()}
+            self.states[body['browser']] = {
+                'activity': Activity(domain, document) if focused else None,
+                'received': time.monotonic(),
+            }
 
-    def current(self, browser, changed=0):
+    def current_activity(self, browser, changed=0):
         with self.lock:
             state = dict(self.states.get(browser, {}))
-        if not state or not state.get('focused') or state['received'] < changed or time.monotonic() - state['received'] > 5:
+        if not state or state['received'] < changed or time.monotonic() - state['received'] > 5:
             return None
-        return state.get('domain')
+        return state['activity']
+
+    def current(self, browser, changed=0):
+        activity = self.current_activity(browser, changed)
+        return activity.domain if activity else None
 
     def connected(self):
         with self.lock:
@@ -90,7 +113,7 @@ class BrowserBridge:
                 if not self.authorized():
                     self.reply(403, {'error': 'unauthorized'})
                 elif self.path in ('/health', '/v1/health'):
-                    self.reply(200, {'ok': True, 'version': '1.0.0'})
+                    self.reply(200, {'ok': True, 'version': __version__})
                 else:
                     self.reply(404, {'error': 'not found'})
 

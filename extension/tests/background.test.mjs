@@ -5,12 +5,13 @@ let moduleCounter = 0;
 const tick = async () => { for (let i = 0; i < 8; i++) await new Promise(resolve => setImmediate(resolve)); };
 const event = () => ({ listeners: [], addListener(listener) { this.listeners.push(listener); }, emit(...args) { for (const listener of this.listeners) listener(...args); } });
 
-async function workerHarness({ paired = false, fetchImpl = null } = {}) {
+async function workerHarness({ paired = false, fetchImpl = null, fileAccessAllowed = false } = {}) {
   const saved = new Map(["chrome", "navigator", "fetch", "setInterval", "clearInterval"].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
   const state = {
     local: paired ? { studytime_pair_token: "ab".repeat(32) } : {}, session: {}, requests: [], intervals: new Map(),
     window: { id: 1, focused: true, type: "normal", state: "normal", left: 0, top: 0, width: 1200, height: 800 },
     tab: { id: 2, windowId: 1, active: true, incognito: false, url: "https://github.com/private?secret" },
+    fileAccessAllowed, fileAccessFailure: null, permissionQueries: 0,
   };
   const storageArea = name => ({
     async get(key) { return { [key]: state[name][key] }; },
@@ -23,6 +24,12 @@ async function workerHarness({ paired = false, fetchImpl = null } = {}) {
     alarms: { created: [], async create(name, options) { this.created.push({ name, options }); }, onAlarm: event() },
     windows: { async getLastFocused() { return { ...state.window }; }, onFocusChanged: event(), onRemoved: event() },
     tabs: { async query() { return [{ ...state.tab }]; }, onActivated: event(), onRemoved: event(), onUpdated: event() },
+    extension: { isAllowedFileSchemeAccess(callback) {
+      state.permissionQueries++;
+      if (state.fileAccessFailure === "throw") throw new Error("file permission check failed");
+      if (state.fileAccessFailure === "lastError") api.runtime.lastError = { message: "file permission check failed" };
+      try { callback(state.fileAccessAllowed); } finally { delete api.runtime.lastError; }
+    } },
   };
   let intervalId = 0;
   Object.defineProperty(globalThis, "chrome", { configurable: true, value: api });
@@ -79,6 +86,146 @@ test("worker pairs locally, polls static PDFs, and stops high-frequency polling 
     assert.equal(state.requests.at(-1).body.domain, null);
     assert.equal(state.intervals.size, 0);
   } finally {
+    harness.restore();
+  }
+});
+
+test("static local documents keep heartbeats without leaking path or filename, and permission revocation clears them", async () => {
+  const harness = await workerHarness({ paired: true, fileAccessAllowed: true });
+  try {
+    const { state, api } = harness;
+    state.tab.url = "file:///C:/private-person/secret-paper.pdf?private=query";
+    api.tabs.onActivated.emit({ tabId: 2, windowId: 1 });
+    await tick();
+    assert.equal(state.requests.at(-1).body.local_document, "pdf");
+    assert.equal(state.requests.at(-1).body.domain, null);
+    assert.equal(state.session.studytime_connection_status.file_access_allowed, true);
+    assert.equal(state.intervals.size, 1);
+    [...state.intervals.values()][0].callback();
+    await tick();
+    assert.equal(state.requests.length, 2);
+    assert.equal(state.requests.at(-1).body.local_document, "pdf");
+    assert.equal(state.permissionQueries, 2);
+    for (const marker of ["file:", "private-person", "secret-paper", ".pdf", "query"]) {
+      assert.equal(JSON.stringify(state.requests.map(request => request.body)).includes(marker), false);
+      assert.equal(JSON.stringify(state.session).includes(marker), false);
+    }
+    state.fileAccessAllowed = false;
+    [...state.intervals.values()][0].callback();
+    await tick();
+    assert.equal(state.requests.at(-1).body.local_document, null);
+    assert.equal(state.requests.at(-1).body.domain, null);
+    assert.equal(state.intervals.size, 0);
+    assert.equal(state.session.studytime_connection_status.file_access_allowed, false);
+  } finally {
+    harness.restore();
+  }
+});
+
+test("unapproved files and permission API failures fail closed without breaking website reporting", async () => {
+  const harness = await workerHarness({ paired: true });
+  try {
+    const { state, api } = harness;
+    state.tab.url = "file:///C:/reading.epub";
+    api.tabs.onActivated.emit({ tabId: 2, windowId: 1 });
+    await tick();
+    assert.equal(state.requests.at(-1).body.local_document, null);
+    assert.equal(state.intervals.size, 0);
+    state.fileAccessAllowed = true;
+    for (const failure of ["throw", "lastError"]) {
+      state.fileAccessFailure = failure;
+      api.alarms.onAlarm.emit({ name: "studytime-refresh" });
+      await tick();
+      assert.equal(state.requests.at(-1).body.local_document, null);
+      assert.equal(state.session.studytime_connection_status.file_access_allowed, false);
+    }
+    state.tab.url = "https://github.com/";
+    api.tabs.onActivated.emit({ tabId: 2, windowId: 1 });
+    await tick();
+    assert.equal(state.requests.at(-1).body.domain, "github.com");
+    assert.equal(state.requests.at(-1).body.local_document, null);
+    assert.equal(state.intervals.size, 1);
+  } finally {
+    harness.restore();
+  }
+});
+
+test("switching file to website to local video never carries the previous document category forward", async () => {
+  const harness = await workerHarness({ paired: true, fileAccessAllowed: true });
+  try {
+    const { state, api } = harness;
+    const cases = [
+      ["file:///C:/reading.txt", null, "text"],
+      ["file:///C:/study/train.py", null, "text"],
+      ["file:///C:/study/result.json", null, "text"],
+      ["https://arxiv.org/abs/2601.00001", "arxiv.org", null],
+      ["file:///C:/video.mp4", null, null],
+      ["file:///C:/diagram.svg", null, "image"],
+      ["https://www.bilibili.com/video/example", "www.bilibili.com", null],
+      ["file:///C:/directory/", null, null],
+      ["file:////server/share/private.pdf", null, null],
+    ];
+    for (const [url, domain, kind] of cases) {
+      state.tab.url = url;
+      api.tabs.onUpdated.emit(2, { url });
+      await tick();
+      assert.equal(state.requests.at(-1).body.domain, domain);
+      assert.equal(state.requests.at(-1).body.local_document, kind);
+      assert.equal(state.intervals.size, domain || kind ? 1 : 0);
+    }
+  } finally {
+    harness.restore();
+  }
+});
+
+test("local document reports clear on blur and incognito, and settings show permission before pairing", async () => {
+  const harness = await workerHarness({ fileAccessAllowed: true });
+  try {
+    const { state, api } = harness;
+    let status = await harness.popup({ type: "STUDYTIME_GET_STATUS" });
+    assert.equal(status.configured, false);
+    assert.equal(status.file_access_allowed, true);
+    assert.equal(state.requests.length, 0);
+    state.tab.url = "file:///C:/reading.md";
+    await harness.popup({ type: "STUDYTIME_SAVE_TOKEN", token: "ab".repeat(32) });
+    assert.equal(state.requests.at(-1).body.local_document, "text");
+    state.window.focused = false;
+    api.windows.onFocusChanged.emit(-1);
+    await tick();
+    assert.equal(state.requests.at(-1).body.local_document, null);
+    assert.equal(state.requests.at(-1).body.focused, false);
+    state.window.focused = true;
+    state.tab.incognito = true;
+    api.windows.onFocusChanged.emit(1);
+    await tick();
+    assert.equal(state.requests.at(-1).body.local_document, null);
+    assert.equal(state.requests.at(-1).body.incognito, true);
+    assert.equal(state.intervals.size, 0);
+  } finally {
+    harness.restore();
+  }
+});
+
+test("a delayed local file request is followed only by the newest navigation snapshot", async () => {
+  let releaseFirst;
+  const firstResponse = new Promise(resolve => { releaseFirst = resolve; });
+  const harness = await workerHarness({ paired: true, fileAccessAllowed: true, fetchImpl: async (_url, _options, number) => number === 1 ? firstResponse : { ok: true, status: 200 } });
+  try {
+    const { state, api } = harness;
+    state.tab.url = "file:///C:/reading.pdf";
+    api.tabs.onActivated.emit({ tabId: 2, windowId: 1 });
+    await tick();
+    state.tab.url = "file:///C:/video.mp4";
+    for (let i = 0; i < 10; i++) api.tabs.onUpdated.emit(2, { status: "complete" });
+    await tick();
+    releaseFirst({ ok: true, status: 200 });
+    await tick();
+    assert.deepEqual(state.requests.map(request => request.body.local_document), ["pdf", null]);
+    assert.equal(state.session.studytime_connection_status.local_document, null);
+    assert.equal(state.intervals.size, 0);
+  } finally {
+    releaseFirst({ ok: true, status: 200 });
+    await tick();
     harness.restore();
   }
 });

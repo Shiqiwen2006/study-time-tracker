@@ -7,9 +7,10 @@ from pathlib import Path
 import threading
 import time
 from . import __version__
-from .browser import BrowserBridge, PORT
+from .browser import BrowserBridge, LOCAL_DOCUMENT_NAMES, PORT
 from .config import Config, BROWSERS, app_id, is_video, matches_domain, wps_identity
 from .discovery import discover_apps
+from .installed_apps import list_installed_apps
 from .engine import Engine
 from .store import Store
 from .windows import Observer, is_autostart, set_autostart
@@ -66,7 +67,7 @@ class Service:
         try:
             self.browser.start()
         except OSError:
-            self.error = '浏览器连接端口 47831 被占用，网页暂不计时；桌面软件仍可统计。'
+            self.error = '浏览器连接端口 47831 被占用，浏览器内的网页和本地文件暂时无法计时。'
         self.thread = threading.Thread(target=self._monitor, daemon=True, name='activity-monitor')
         self.thread.start()
         if not self.config.data['initialized']:
@@ -99,7 +100,18 @@ class Service:
         config = self.config.snapshot()
         if exe in BROWSERS:
             browser = BROWSERS[exe]
-            domain = self.browser.current(browser, snapshot['changed'])
+            activity = self.browser.current_activity(browser, snapshot['changed'])
+            if not activity:
+                return None
+            if activity.local_document:
+                label = {'chrome': 'Chrome', 'edge': 'Edge'}[browser]
+                return {
+                    'id': f'document:{browser}:{activity.local_document}',
+                    'name': f'{label} · {LOCAL_DOCUMENT_NAMES[activity.local_document]}',
+                    'kind': 'document',
+                    'category': '本地文件阅读',
+                }
+            domain = activity.domain
             if not domain or is_video(domain):
                 return None
             for site in sorted(config['websites'], key=lambda s: -len(s['domain'])):
@@ -178,6 +190,10 @@ class Service:
         return discover_apps(self.config.snapshot()['apps'])
 
     @public_api
+    def list_installed_apps(self):
+        return list_installed_apps(self.config.snapshot()['apps'])
+
+    @public_api
     def save_apps(self, apps):
         with self.lock:
             self.config.update_apps(apps)
@@ -229,7 +245,7 @@ class Service:
             return "'" + text if text.startswith(('=', '+', '-', '@', '\t', '\r')) else text
         with open(path, 'w', newline='', encoding='utf-8-sig') as stream:
             writer = csv.writer(stream)
-            writer.writerow(['开始时间（北京时间）', '结束时间（北京时间）', '应用或网站', '类型', '分类', '秒数', '手动修正'])
+            writer.writerow(['开始时间（北京时间）', '结束时间（北京时间）', '学习来源', '类型', '分类', '秒数', '手动修正'])
             for row in report['sessions']:
                 writer.writerow([datetime.fromtimestamp(row['start'], TZ).isoformat(), datetime.fromtimestamp(row['end'], TZ).isoformat(), safe(row['name']), row['kind'], safe(row['category']), round(row['seconds'], 3), '是' if row['manual'] else '否'])
         return {'ok': True, 'path': path}

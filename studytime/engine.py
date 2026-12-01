@@ -23,7 +23,7 @@ def _finite(value: float, label: str) -> float:
 class Engine:
     """Call ``tick`` with a system-wide last-input age every second.
 
-    Sources are dictionaries with id, name, kind (app/website), and category.
+    Sources have an id, display name, kind (app/website/document), and category.
     The previous observation owns the interval up to the next observation.
     A current blocked observation suppresses the boundary interval too, which
     avoids crediting a lock/pause boundary whose exact time is not observable.
@@ -52,8 +52,8 @@ class Engine:
     def _source(source: dict | None) -> dict | None:
         if source is None:
             return None
-        if source.get("kind") not in ("app", "website"):
-            raise ValueError("Source kind must be app or website")
+        if source.get("kind") not in ("app", "website", "document"):
+            raise ValueError("Invalid activity source kind")
         result = {key: str(source.get(key, "")) for key in ("id", "name", "kind", "category")}
         if not result["id"] or not result["name"]:
             raise ValueError("Source id and name are required")

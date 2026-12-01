@@ -85,6 +85,35 @@ def test_http_authenticated_activity_and_health(http_bridge):
     assert request(port, method="GET", path="/health")[0] == 200
 
 
+def test_http_local_document_expires_and_cannot_cross_window_switch(http_bridge, monkeypatch):
+    bridge, port = http_bridge
+    clock = [100.]
+    monkeypatch.setattr(browser_module.time, "monotonic", lambda: clock[0])
+    local = {**ACTIVITY, "domain": None, "local_document": "pdf"}
+    assert request(port, body=local)[0] == 200
+    assert bridge.current_activity("chrome", 99) == (None, "pdf")
+    assert bridge.current("chrome") is None
+    assert bridge.current_activity("chrome", 101) is None
+    assert bridge.current_activity("edge") is None
+    clock[0] = 105.01
+    assert bridge.current_activity("chrome") is None
+    for change in ({"incognito": True}, {"incognito": "false"}, {"focused": False}):
+        assert request(port, body={**local, **change})[0] == 200
+        assert bridge.current_activity("chrome") is None
+    assert request(port, body=ACTIVITY)[0] == 200
+    assert bridge.current_activity("chrome") == ("arxiv.org", None)
+
+
+@pytest.mark.parametrize("document,domain", [
+    ("file:///C:/private/report.pdf", None), ("report.pdf", None),
+    ("video", None), ({"name": "report.pdf"}, None), ("text", "github.com"),
+])
+def test_http_rejects_ambiguous_or_identifying_document_values(http_bridge, document, domain):
+    bridge, port = http_bridge
+    assert request(port, body={**ACTIVITY, "local_document": document, "domain": domain})[0] == 400
+    assert bridge.current_activity("chrome") is None
+
+
 @pytest.mark.parametrize("headers", [
     {"Authorization": ""}, {"Authorization": "Bearer incorrect"},
     {"Origin": "https://evil.example"}, {"Host": "evil.example"},
