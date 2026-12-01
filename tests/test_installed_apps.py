@@ -295,3 +295,302 @@ def test_legacy_browser_source_cannot_count_whole_app_or_borrow_chrome_tab(picke
     assert picker_service._source({'path': path, 'changed': 0}) is None
     assert picker_service.save_apps(picker_service.config.snapshot()['apps'])['ok']
     assert picker_service.config.snapshot()['apps'][0]['enabled'] is False
+
+
+@pytest.mark.parametrize('extra,visible', [
+    ({}, True), ({'SystemComponent': 0}, True), ({'SystemComponent': 1}, False),
+    ({'SystemComponent': '1'}, False), ({'ParentKeyName': 'Parent'}, False),
+    ({'ParentDisplayName': 'Parent'}, False), ({'ReleaseType': 'Security Update'}, False),
+    ({'ReleaseType': 'Hotfix'}, False), ({'ReleaseType': 'Update'}, False),
+    ({'ReleaseType': 'Service Pack'}, False), ({'ReleaseType': 'Application'}, True),
+])
+def test_uninstall_visibility_matches_product_not_executable_presence(extra, visible):
+    assert inventory._visible_uninstall_product({'DisplayName': 'Installed product', **extra}) is visible
+    assert inventory._visible_uninstall_product({'DisplayName': '', **extra}) is False
+
+
+def product(name, key='registration-1', **metadata):
+    return {'record_type': 'product', 'product_key': key, 'source': 'uninstall',
+            'name': name, 'path': '', **metadata}
+
+
+def test_product_without_executable_remains_visible_and_explains_manual_selection():
+    rows = inventory._canonical_rows([product('A design application', version='3.2', publisher='A publisher')])
+    assert len(rows) == 1
+    row = rows[0]
+    assert row['id'].startswith('product:')
+    assert row['path'] == row['exe'] == ''
+    assert row['trackable'] is row['selectable'] is row['enabled'] is row['added'] is False
+    assert row['manual_select'] is True
+    assert '主程序' in row['blocked_reason']
+    assert row['version'] == '3.2' and row['publisher'] == 'A publisher'
+
+
+@pytest.mark.parametrize('name', ['Microsoft Visual C++ 2022 Redistributable (x64)',
+                                'Microsoft Windows Desktop Runtime 9.0', 'Windows SDK',
+                                'Microsoft Edge WebView2 Runtime', '某软件运行库'])
+def test_runtime_products_are_shown_but_cannot_use_their_icon_as_tracking_exe(tmp_path, name):
+    icon = executable(tmp_path / 'SharedPanel.exe')
+    rows = inventory._canonical_rows([
+        product(name, icon_location=icon),
+        {'name': name, 'path': icon, 'source': 'uninstall', 'product_key': 'registration-1', 'icon_only': True},
+    ])
+    assert len(rows) == 1
+    assert rows[0]['path'] == ''
+    assert rows[0]['manual_select'] is False
+    assert rows[0]['is_browser'] is False
+    assert '运行库' in rows[0]['blocked_reason']
+    assert inventory._icon_resource(rows[0]) == [(icon, 0)]
+
+
+@pytest.mark.parametrize('filename', ['unins000.exe', 'setup.exe', 'Update.exe', 'javaw.exe', 'rundll32.exe'])
+def test_product_maintenance_or_shared_host_icon_never_becomes_app_path(tmp_path, filename):
+    icon = executable(tmp_path / filename)
+    rows = inventory._canonical_rows([
+        product('Installed editor', icon_location=icon),
+        {'name': 'Installed editor', 'path': icon, 'source': 'uninstall',
+         'product_key': 'registration-1', 'icon_only': True},
+    ])
+    assert len(rows) == 1 and rows[0]['id'].startswith('product:')
+    assert rows[0]['path'] == '' and rows[0]['trackable'] is False
+
+
+def test_unrelated_gui_icon_is_not_promoted_to_tracking_path(tmp_path, monkeypatch):
+    icon = executable(tmp_path / 'SharedControlPanel.exe')
+    monkeypatch.setattr(inventory, '_file_description', lambda path: 'Shared control panel')
+    rows = inventory._canonical_rows([
+        product('An actual editor', icon_location=icon),
+        {'name': 'An actual editor', 'path': icon, 'source': 'uninstall',
+         'product_key': 'registration-1', 'icon_only': True},
+    ])
+    assert len(rows) == 1 and rows[0]['path'] == ''
+
+
+def test_product_merge_preserves_trackable_id_and_all_searchable_names(tmp_path):
+    path = executable(tmp_path / 'Code.exe')
+    rows = inventory._canonical_rows([
+        {'name': 'Visual Studio Code', 'path': path, 'source': 'start_menu'},
+        product('Microsoft Visual Studio Code (User)', publisher='Microsoft Corporation', version='1.95'),
+        {'name': 'Microsoft Visual Studio Code (User)', 'path': path, 'source': 'uninstall',
+         'product_key': 'registration-1', 'icon_only': True},
+    ])
+    assert len(rows) == 1
+    assert rows[0]['id'] == app_id(path)
+    assert rows[0]['name'] == 'VS Code'
+    assert rows[0]['trackable'] is rows[0]['selectable'] is True
+    assert set(rows[0]['aliases']) == {'VS Code', 'Visual Studio Code', 'Microsoft Visual Studio Code (User)'}
+    assert rows[0]['publisher'] == 'Microsoft Corporation'
+    assert rows[0]['sources'] == ['start_menu', 'uninstall']
+
+
+def test_separate_product_registrations_with_same_name_and_icon_are_not_lost(tmp_path):
+    path = executable(tmp_path / 'Editor.exe')
+    rows = inventory._canonical_rows([
+        {'name': 'Editor', 'path': path, 'source': 'start_menu'},
+        product('Editor', 'registration-x64', version='2.0'),
+        product('Editor', 'registration-x86', version='1.0'),
+        {'name': 'Editor', 'path': path, 'source': 'uninstall', 'product_key': 'registration-x64'},
+        {'name': 'Editor', 'path': path, 'source': 'uninstall', 'product_key': 'registration-x86'},
+    ])
+    assert len(rows) == 2
+    assert len({row['id'] for row in rows}) == 2
+    assert sum(row['trackable'] for row in rows) == 1
+    assert {row['version'] for row in rows} == {'1.0', '2.0'}
+    blocked = next(row for row in rows if not row['trackable'])
+    assert blocked['path'] == '' and blocked['manual_select'] is False
+    assert '共享程序入口' in blocked['blocked_reason']
+
+
+def test_unresolved_package_has_stable_id_across_upgrade_and_keeps_start_name():
+    first = {'record_type': 'package', 'product_key': 'Example.App_publisher',
+             'package_family': 'Example.App_publisher', 'source': 'msix',
+             'name': 'Example application', 'path': '', 'version': '1.0.0.0',
+             'aliases': ['开始菜单中的应用名称']}
+    before = inventory._canonical_rows([first])[0]
+    after = inventory._canonical_rows([first, {**first, 'version': '2.0.0.0'}])
+    assert len(after) == 1
+    assert after[0]['id'] == before['id'] and before['id'].startswith('package:')
+    assert after[0]['version'] == '2.0.0.0'
+    assert after[0]['trackable'] is False and after[0]['manual_select'] is True
+    assert '开始菜单中的应用名称' in after[0]['aliases']
+
+
+def test_msix_package_metadata_merges_into_existing_gui_identity(tmp_path):
+    path = executable(tmp_path / 'WindowsApps' / 'Example.App_2.0.0.0_x64__publisher' / 'Editor.exe')
+    rows = inventory._canonical_rows([
+        {'record_type': 'package', 'name': 'Example Settings name', 'product_key': 'Example.App_publisher',
+         'package_family': 'Example.App_publisher', 'source': 'msix', 'version': '2.0.0.0'},
+        {'name': 'Editor', 'path': path, 'source': 'msix', 'package_family': 'Example.App_publisher'},
+    ])
+    assert len(rows) == 1 and rows[0]['id'] == app_id(path)
+    assert rows[0]['version'] == '2.0.0.0'
+    assert rows[0]['aliases'] == ['Editor', 'Example Settings name']
+
+
+def test_registered_system_package_without_start_entry_is_visible_but_cannot_be_linked(tmp_path, monkeypatch):
+    path = executable(tmp_path / 'AUserApp.exe')
+    cached = fake_inventory(monkeypatch, [{
+        'record_type': 'package', 'name': 'Example.SystemComponent',
+        'product_key': 'Example.SystemComponent_publisher', 'package_family': 'Example.SystemComponent_publisher',
+        'source': 'msix', 'system_component': True,
+    }])
+    ident = cached[0]['id']
+    rows = inventory.list_installed_apps([{'path': path, 'inventory_id': ident, 'enabled': True}])
+    component = next(row for row in rows if row['id'] == ident)
+    assert component['category'] == '系统组件'
+    assert component['path'] == ''
+    assert component['manual_select'] is component['trackable'] is component['added'] is component['enabled'] is False
+    assert '系统组件 · 无独立应用入口' in component['blocked_reason']
+
+
+def test_system_package_record_does_not_hide_a_separate_verified_foreground_exe(tmp_path):
+    path = executable(tmp_path / 'WindowsApps' / 'Example.System_1.0.0.0_x64__publisher' / 'Panel.exe')
+    rows = inventory._canonical_rows([
+        {'record_type': 'package', 'name': 'Example.System', 'product_key': 'Example.System_publisher',
+         'package_family': 'Example.System_publisher', 'source': 'msix', 'system_component': True},
+        {'name': 'A foreground panel', 'path': path, 'source': 'msix', 'package_family': 'Example.System_publisher'},
+    ])
+    assert len(rows) == 2
+    assert sum(row['trackable'] for row in rows) == 1
+    assert next(row for row in rows if row['trackable'])['id'] == app_id(path)
+
+
+@pytest.mark.parametrize('filename,name', [('chrome.exe', 'Google Chrome'), ('msedge.exe', 'Microsoft Edge'),
+                                          ('firefox.exe', 'Mozilla Firefox')])
+def test_browser_is_visible_but_never_directly_addable_or_overlaid(tmp_path, monkeypatch, filename, name):
+    path = executable(tmp_path / filename)
+    rows = fake_inventory(monkeypatch, [
+        product(name, icon_location=path),
+        {'name': name, 'path': path, 'source': 'start_menu'},
+        {'name': name, 'path': path, 'source': 'uninstall', 'product_key': 'registration-1'},
+    ])
+    assert len(rows) == 1
+    public = inventory.list_installed_apps([{'path': path, 'enabled': True, 'name': 'Legacy browser name'}])[0]
+    assert public['name'] == name and public['is_browser'] is True
+    assert public['trackable'] is public['selectable'] is public['enabled'] is public['added'] is False
+    assert public['manual_select'] is False and '浏览器' in public['blocked_reason']
+    assert public['browser_family'] == BROWSERS[filename]
+    assert public['browser_supported'] is (filename in ('chrome.exe', 'msedge.exe'))
+    assert not any(key.startswith('_') for key in public)
+
+
+def test_browser_product_remains_disabled_when_its_executable_is_unresolved():
+    row = inventory._canonical_rows([product('Google Chrome')])[0]
+    assert row['is_browser'] is True
+    assert row['path'] == '' and row['manual_select'] is False
+    assert row['browser_family'] == 'chrome' and row['browser_supported'] is True
+
+
+@pytest.mark.parametrize('name,family', [('Google Chrome', 'chrome'), ('Microsoft Edge', 'edge'),
+                                       ('Mozilla Firefox', 'unsupported'), ('Brave', 'unsupported'),
+                                       ('Microsoft Edge Update', 'unsupported')])
+def test_unresolved_browser_product_reports_extension_support_truthfully(name, family):
+    row = inventory._canonical_rows([product(name)])[0]
+    assert row['is_browser']
+    assert row['browser_family'] == family
+    assert row['browser_supported'] is (family != 'unsupported')
+    if family == 'unsupported':
+        assert '暂不支持' in row['blocked_reason']
+
+
+def test_metadata_only_icon_can_render_without_any_tracking_path(tmp_path):
+    icon = tmp_path / 'product.png'
+    Image.new('RGBA', (32, 32), (0, 100, 200, 255)).save(icon)
+    row = inventory._canonical_rows([product('Installed product', icon_location=str(icon))])[0]
+    assert row['path'] == ''
+    assert inventory._row_icon(row).startswith('data:image/png;base64,')
+
+
+def test_blocked_products_do_not_hide_configured_portable_apps(tmp_path, monkeypatch):
+    path = executable(tmp_path / 'PortableEditor.exe')
+    fake_inventory(monkeypatch, [product('Portable Editor'), product('Example Runtime', key='runtime')])
+    rows = inventory.list_installed_apps([{'name': 'Portable Editor', 'path': path, 'enabled': True}])
+    assert len(rows) == 3
+    portable = next(row for row in rows if row['path'])
+    assert portable['added'] and portable['enabled'] and portable['trackable']
+    assert all(not row['added'] and not row['enabled'] for row in rows if not row['path'])
+
+
+def test_registry_scan_retains_visible_products_and_deduplicates_only_mirrored_registration(monkeypatch):
+    import winreg
+
+    class Key:
+        def __init__(self, data):
+            self.data = data
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+    common = {
+        'Runtime': {'DisplayName': 'Microsoft Windows Desktop Runtime', 'DisplayVersion': '9.0'},
+        'NoExe': {'DisplayName': 'Unresolved program', 'Publisher': 'Example'},
+        'Hidden': {'DisplayName': 'Hidden component', 'SystemComponent': 1},
+        'Child': {'DisplayName': 'Child update', 'ParentKeyName': 'Runtime'},
+    }
+
+    def open_key(root, location, reserved=0, access=0):
+        if isinstance(root, Key):
+            return Key(root.data[location])
+        if root != winreg.HKEY_CURRENT_USER or not location.endswith('Uninstall'):
+            raise FileNotFoundError()
+        data = dict(common)
+        data['SeparateProduct'] = {'DisplayName': 'Same product', 'DisplayVersion':
+                                   '2.0' if access & winreg.KEY_WOW64_64KEY else '1.0'}
+        return Key(data)
+
+    def query_value(key, field):
+        if field not in key.data:
+            raise FileNotFoundError()
+        return key.data[field], winreg.REG_SZ
+
+    monkeypatch.setattr(winreg, 'OpenKey', open_key)
+    monkeypatch.setattr(winreg, 'QueryValueEx', query_value)
+    monkeypatch.setattr(winreg, 'QueryInfoKey', lambda key: (len(key.data), 0, 0))
+    monkeypatch.setattr(winreg, 'EnumKey', lambda key, index: list(key.data)[index])
+    rows = inventory._registry_inventory()
+    assert len(rows) == 4
+    assert all(row['record_type'] == 'product' and row['path'] == '' for row in rows)
+    assert len({row['product_key'] for row in rows}) == 4
+    assert {row['name'] for row in rows} == {'Microsoft Windows Desktop Runtime', 'Unresolved program', 'Same product'}
+    assert {row['version'] for row in rows if row['name'] == 'Same product'} == {'1.0', '2.0'}
+
+
+def test_manually_linked_product_shows_added_state_without_becoming_tracking_source(tmp_path, monkeypatch):
+    path = executable(tmp_path / 'DesignApp.exe')
+    cached = fake_inventory(monkeypatch, [product('A design package')])
+    inventory_id = cached[0]['id']
+    configured = {'path': path, 'name': 'My design app', 'enabled': True, 'inventory_id': inventory_id}
+    rows = inventory.list_installed_apps([configured])
+    metadata = next(row for row in rows if row['id'] == inventory_id)
+    app = next(row for row in rows if row['trackable'])
+    assert metadata['added'] is metadata['enabled'] is True
+    assert metadata['path'] == metadata['exe'] == ''
+    assert metadata['trackable'] is metadata['selectable'] is False
+    assert metadata['linked_app_id'] == app['id']
+    assert metadata['linked_app_ids'] == [app['id']]
+    assert app['inventory_id'] == inventory_id and app['added'] is True
+    assert cached[0]['added'] is cached[0]['enabled'] is False
+    disabled = inventory.list_installed_apps([{**configured, 'enabled': False}])
+    assert next(row for row in disabled if row['id'] == inventory_id)['enabled'] is False
+    removed = inventory.list_installed_apps([])
+    assert len(removed) == 1 and removed[0]['added'] is False
+
+
+@pytest.mark.parametrize('name', ['Google Chrome', 'Microsoft Windows Desktop Runtime'])
+def test_manual_link_cannot_mark_browser_or_runtime_product_added(tmp_path, monkeypatch, name):
+    path = executable(tmp_path / 'UserSelected.exe')
+    inventory_id = fake_inventory(monkeypatch, [product(name)])[0]['id']
+    rows = inventory.list_installed_apps([{'path': path, 'enabled': True, 'inventory_id': inventory_id}])
+    metadata = next(row for row in rows if row['id'] == inventory_id)
+    assert metadata['added'] is metadata['enabled'] is False
+    assert metadata['trackable'] is False
+
+
+def test_legacy_browser_config_cannot_claim_an_unresolved_application_product(tmp_path, monkeypatch):
+    path = executable(tmp_path / 'Chrome.exe')
+    inventory_id = fake_inventory(monkeypatch, [product('Unresolved application')])[0]['id']
+    rows = inventory.list_installed_apps([{'path': path, 'enabled': True, 'inventory_id': inventory_id}])
+    assert next(row for row in rows if row['id'] == inventory_id)['added'] is False

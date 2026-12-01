@@ -42,6 +42,21 @@ def test_app_matching_uses_full_path_and_respects_disabled(service, tmp_path):
     assert service._source(snapshot(actual)) is None
 
 
+def test_program_chosen_for_an_installation_keeps_its_own_timer_identity_and_selection(service, tmp_path):
+    path = tmp_path / "reader.exe"
+    product = "product:" + "a" * 24
+    allow_app(service, path, inventory_id=product)
+    assert service._source(snapshot(path))["id"] == app_id(str(path))
+    # A client that only edits the display name may omit the install-list link.
+    allow_app(service, path, name="My reader", enabled=False)
+    restored = Config(service.config.directory).snapshot()["apps"][0]
+    assert restored["inventory_id"] == product and restored["enabled"] is False
+    assert service._source(snapshot(path)) is None
+    with pytest.raises(ValueError, match="所选安装项"):
+        allow_app(service, path, inventory_id="arbitrary.exe")
+    assert service.config.snapshot()["apps"][0] == restored
+
+
 def test_browser_only_counts_whitelist_and_video_deny_wins(service, tmp_path):
     foreground = snapshot(tmp_path / "chrome.exe")
     service.browser.accept({"browser": "chrome", "focused": True, "domain": "arxiv.org"})
@@ -308,3 +323,24 @@ def test_win32_observer_handles_tick_wrap_and_fails_closed(monkeypatch, unlocked
     assert sample["idle_seconds"] == pytest.approx(1.49)
     assert sample["blocked"] is not (unlocked and readable and input_ok)
     assert not {"title", "keys", "url", "content"}.intersection(sample)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows hosted app windows")
+@pytest.mark.parametrize("child_paths,selected", [
+    ({2: "One.exe", 3: "One.exe"}, "One.exe"),
+    ({2: "One.exe", 3: "Two.exe"}, ""),
+    ({2: "", 3: ""}, ""),
+])
+def test_store_app_in_shared_foreground_frame_uses_only_unique_core_window(monkeypatch, child_paths, selected):
+    # A toolbar in the same frame must not be mistaken for the app window.
+    paths = {1: "ApplicationFrameHost.exe", 4: "Toolbar.exe", **child_paths}
+    def enum_children(parent, visitor, data):
+        for child in (2, 3, 4):
+            visitor(child, data)
+    def class_name(child, name, length):
+        name.value = "Windows.UI.Core.CoreWindow" if child != 4 else "ToolbarWindow32"
+        return len(name.value)
+
+    monkeypatch.setattr(windows_module, "_window_process_path", paths.get)
+    monkeypatch.setattr(windows_module, "user32", SimpleNamespace(EnumChildWindows=enum_children, GetClassNameW=class_name))
+    assert windows_module._foreground_path(1) == selected

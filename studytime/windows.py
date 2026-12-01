@@ -13,6 +13,9 @@ if sys.platform == 'win32':
     kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
     user32.GetForegroundWindow.restype = W.HWND
     user32.GetWindowThreadProcessId.argtypes = [W.HWND, ctypes.POINTER(W.DWORD)]
+    EnumChildProc = ctypes.WINFUNCTYPE(W.BOOL, W.HWND, W.LPARAM)
+    user32.EnumChildWindows.argtypes = [W.HWND, EnumChildProc, W.LPARAM]
+    user32.GetClassNameW.argtypes = [W.HWND, W.LPWSTR, ctypes.c_int]
     kernel32.OpenProcess.argtypes = [W.DWORD, W.BOOL, W.DWORD]
     kernel32.OpenProcess.restype = W.HANDLE
     kernel32.QueryFullProcessImageNameW.argtypes = [W.HANDLE, W.DWORD, W.LPWSTR, ctypes.POINTER(W.DWORD)]
@@ -28,6 +31,44 @@ if sys.platform == 'win32':
 
 class LASTINPUTINFO(ctypes.Structure):
     _fields_ = [('cbSize', W.UINT), ('dwTime', W.DWORD)]
+
+
+def _window_process_path(hwnd):
+    pid = W.DWORD()
+    user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+    process = kernel32.OpenProcess(0x1000, False, pid.value)
+    if not process:
+        return ''
+    try:
+        size = W.DWORD(32768)
+        buffer = ctypes.create_unicode_buffer(size.value)
+        if kernel32.QueryFullProcessImageNameW(process, 0, buffer, ctypes.byref(size)):
+            return buffer.value
+        return ''
+    finally:
+        kernel32.CloseHandle(process)
+
+
+def _foreground_path(hwnd):
+    path = _window_process_path(hwnd)
+    if not path or Path(path).name.lower() != 'applicationframehost.exe':
+        return path
+    # Some Windows Store apps have a shared outer window. Its CoreWindow
+    # belongs to the actual foreground app, which has its own executable.
+    hosted = set()
+
+    @EnumChildProc
+    def visit(child, _):
+        name = ctypes.create_unicode_buffer(128)
+        if user32.GetClassNameW(child, name, len(name)) and name.value == 'Windows.UI.Core.CoreWindow':
+            child_path = _window_process_path(child)
+            if child_path and os.path.normcase(child_path) != os.path.normcase(path):
+                hosted.add(child_path)
+        return True
+
+    user32.EnumChildWindows(hwnd, visit, 0)
+    return hosted.pop() if len(hosted) == 1 else ''
+
 
 class Observer:
     def __init__(self):
@@ -49,18 +90,7 @@ class Observer:
         hwnd = user32.GetForegroundWindow()
         if hwnd != self.hwnd:
             self.hwnd, self.changed = hwnd, time.monotonic()
-        pid = W.DWORD()
-        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        path = ''
-        process = kernel32.OpenProcess(0x1000, False, pid.value)
-        if process:
-            try:
-                size = W.DWORD(32768)
-                buffer = ctypes.create_unicode_buffer(size.value)
-                if kernel32.QueryFullProcessImageNameW(process, 0, buffer, ctypes.byref(size)):
-                    path = buffer.value
-            finally:
-                kernel32.CloseHandle(process)
+        path = _foreground_path(hwnd)
         return {'now': now, 'idle_seconds': idle / 1000, 'blocked': not(ok and unlocked and hwnd and path), 'path': path, 'hwnd': int(hwnd or 0), 'changed': self.changed}
 
 def startup_command():

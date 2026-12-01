@@ -19,7 +19,7 @@ VIDEO_DOMAINS = ('bilibili.com', 'b23.tv', 'youtube.com', 'youtu.be', 'douyin.co
 # Only Chrome and Edge have a paired tab bridge. Recognizing another browser
 # here excludes whole-application time; it does not enable website tracking.
 BROWSERS = dict.fromkeys((
-    'firefox.exe', 'brave.exe', 'slbrowser.exe', 'quark.exe', 'chromium.exe',
+    'firefox.exe', 'brave.exe', 'slbrowser.exe', 'quark.exe', 'chromium.exe', 'iexplore.exe',
     'chrome_proxy.exe', 'msedge_proxy.exe', 'vivaldi.exe', 'opera.exe',
     'opera_gx.exe', 'browser.exe', '360chrome.exe', '360se.exe',
     'sogouexplorer.exe', 'qqbrowser.exe', 'liebao.exe', 'maxthon.exe',
@@ -119,6 +119,8 @@ class Config:
                 os.path.normcase(os.path.abspath(str(item.get('path', ''))))
                 for item in self.data['apps'] if is_browser_executable(str(item.get('path', '')))
             }
+            linked_products = {item['id']: item['inventory_id'] for item in self.data['apps']
+                               if item.get('id') and item.get('inventory_id')}
         clean = {}
         for item in apps:
             path = str(item.get('path', '')).strip()
@@ -136,6 +138,11 @@ class Config:
             record = {'id': app_id(path, family), 'name': name, 'path': path, 'exe': exe, 'category': category, 'enabled': False if browser else bool(item.get('enabled', True))}
             if family:
                 record['package_family'] = family
+            product_id = item.get('inventory_id', linked_products.get(record['id']))
+            if product_id and not browser:
+                if not isinstance(product_id, str) or not re.fullmatch(r'(?:product|package):[0-9a-f]{24}', product_id):
+                    raise ValueError('无法识别所选安装项，请重新选择软件')
+                record['inventory_id'] = product_id
             clean[record['id']] = record
         with self.lock:
             self.data['apps'] = list(clean.values())
